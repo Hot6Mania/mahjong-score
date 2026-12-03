@@ -1350,7 +1350,7 @@ export function matchHighlightSession(recordSession: string, targetSession: stri
   const m1 = recordSession.match(/제\s*(\d+)\s*회/);
   const m2 = targetSession.match(/제\s*(\d+)\s*회/);
   if (m1 && m2) {
-    return m1[1] === m2[1];
+    return parseInt(m1[1], 10) === parseInt(m2[1], 10);
   }
   return recordSession.replace(/\s+/g, '') === targetSession.replace(/\s+/g, '');
 }

@@ -177,13 +177,24 @@ const parseSessionFromLocation = (): string => {
   return String(routeSession).trim();
 };
 
+// 회차 문자열("제22회 (26.10.25)", "제9회", "9회", "9")에서 회차 번호 추출
+const extractSessionNumber = (value?: string | null): number | null => {
+  const clean = (value || '').trim();
+  if (!clean) return null;
+  if (/^\d+$/.test(clean)) return parseInt(clean, 10);
+  const fullMatch = clean.match(/제\s*(\d+)\s*회/);
+  if (fullMatch && fullMatch[1]) return parseInt(fullMatch[1], 10);
+  const shortMatch = clean.match(/^(\d+)\s*회$/);
+  if (shortMatch && shortMatch[1]) return parseInt(shortMatch[1], 10);
+  return null;
+};
+
 // 회차 문자열("제22회 (26.10.25)")에서 URL 파라미터용 짧은 회차 번호("22") 추출
 const toSessionUrlParam = (sessionName?: string | null): string => {
   const raw = (sessionName || '').trim();
   if (!raw) return '';
-  if (/^\d+$/.test(raw)) return raw;
-  const m = raw.match(/제\s*(\d+)\s*회/);
-  if (m && m[1]) return m[1];
+  const num = extractSessionNumber(raw);
+  if (num !== null) return String(num);
   return raw;
 };
 
@@ -191,18 +202,27 @@ const toSessionUrlParam = (sessionName?: string | null): string => {
 const toShortSessionLabel = (sessionName?: string | null): string => {
   const raw = (sessionName || '').trim();
   if (!raw) return '';
-  if (/^\d+$/.test(raw)) return `제${raw}회`;
-  const m = raw.match(/제\s*(\d+)\s*회/);
-  if (m && m[1]) return `제${m[1]}회`;
+  const num = extractSessionNumber(raw);
+  if (num !== null) return `제${num}회`;
   return raw.split('(')[0].trim() || raw;
 };
 
-// URL 회차 파라미터("22" 또는 "제22회")와 실제 회차 이름("제22회 (26.10.25)") 매칭 확인
+// URL 회차 파라미터("9" 또는 "제9회")와 실제 회차 이름("제9회 (26.07.12)") 매칭 확인
 const matchSessionByUrlParam = (candidateSession: string, urlSessionParam: string): boolean => {
   const cleanParam = (urlSessionParam || '').trim();
-  if (!cleanParam || !candidateSession) return false;
-  const target = /^\d+$/.test(cleanParam) ? `제${cleanParam}회` : cleanParam;
-  return matchHighlightSession(candidateSession, target) || candidateSession.includes(cleanParam);
+  const cleanCandidate = (candidateSession || '').trim();
+  if (!cleanParam || !cleanCandidate) return false;
+
+  const paramNum = extractSessionNumber(cleanParam);
+  const candidateNum = extractSessionNumber(cleanCandidate);
+  if (paramNum !== null) {
+    return candidateNum !== null && candidateNum === paramNum;
+  }
+
+  return (
+    matchHighlightSession(cleanCandidate, cleanParam) ||
+    (candidateNum === null && cleanCandidate.replace(/\s+/g, '').includes(cleanParam.replace(/\s+/g, '')))
+  );
 };
 
 // URL 쿼리(?tab=), 경로(/dashboard/:tab) 및 해시(#tab)에서 현재 탭 추출
@@ -1268,7 +1288,7 @@ const filteredMatrixRows = computed(() => {
 
 const navigateToSession = (sessionColName: string) => {
   const cleaned = sessionColName.split('\n')[0].trim();
-  const match = displayedAvailableSessions.value.find(s => s.includes(cleaned) || cleaned.includes(s));
+  const match = displayedAvailableSessions.value.find(s => matchSessionByUrlParam(s, cleaned));
   if (match) {
     selectedSession.value = match;
   }
