@@ -751,6 +751,8 @@ export async function submitAttendance(
 
   const cipher = localStorage.getItem('google_refresh_cipher');
   const lastName = getLastAttendeeName();
+  const cachedCreatorPin = lastName ? (getSavedPins()[lastName] || '') : '';
+  const attendeePinHash = isProxy ? '' : pinHash;
 
   const normalizedMemo = (attendeeInput.memo ?? '').trim();
 
@@ -769,9 +771,10 @@ export async function submitAttendance(
           ...attendeeInput,
           name: trimmedName,
           memo: normalizedMemo,
-          pinHash
+          pinHash: attendeePinHash
         },
         pin: trimmedPin,
+        creator_pin: cachedCreatorPin || undefined,
         creator_name: lastName,
         my_name: lastName,
         refresh_cipher: cipher,
@@ -782,8 +785,8 @@ export async function submitAttendance(
 
     const json = await res.json().catch(() => null);
     if (res.ok && json && json.success && json.data) {
-      if (trimmedPin && trimmedPin.length >= 4 && trimmedPin !== 'admin_bypass') {
-        saveUserPin(trimmedName, trimmedPin, !isProxy);
+      if (!isProxy && trimmedPin && trimmedPin.length >= 4 && trimmedPin !== 'admin_bypass') {
+        saveUserPin(trimmedName, trimmedPin, true);
       }
       recordServerScheduleSync(json.data);
       return { success: true, data: json.data };
@@ -822,7 +825,7 @@ export async function submitAttendance(
       return { success: false, data: currentData, error: 'PIN 비밀번호가 일치하지 않습니다.' };
     }
     const existingValidPin = (existing.pinHash && existing.pinHash !== 'admin_bypass' && (existing.name === targetDay.creator || existing.pinHash !== targetDay.creatorPinHash)) ? existing.pinHash : '';
-    const finalPin = pinHash || existingValidPin || '';
+    const finalPin = (!isProxy && pinHash) ? pinHash : (existingValidPin || (canManage ? 'admin_bypass' : ''));
 
     targetDay.attendees[existingIdx] = {
       ...existing,
@@ -846,7 +849,7 @@ export async function submitAttendance(
       endTime: attendeeInput.endTime,
       isCustomTime: attendeeInput.isCustomTime,
       memo: normalizedMemo,
-      pinHash: pinHash || '',
+      pinHash: (!isProxy && pinHash) ? pinHash : (canManage ? 'admin_bypass' : ''),
       updatedAt: Date.now()
     });
   }
@@ -858,8 +861,8 @@ export async function submitAttendance(
   targetDay.sessionType = updatedSession.sessionType;
 
   currentData.updatedAt = Date.now();
-  if (trimmedPin && trimmedPin.length >= 4) {
-    saveUserPin(trimmedName, trimmedPin, !isProxy);
+  if (!isProxy && trimmedPin && trimmedPin.length >= 4 && trimmedPin !== 'admin_bypass') {
+    saveUserPin(trimmedName, trimmedPin, true);
   }
   saveLocalMonthSchedule(currentData);
 
@@ -916,6 +919,7 @@ export async function submitBatchAttendance(
 
   const cipher = localStorage.getItem('google_refresh_cipher');
   const lastName = getLastAttendeeName();
+  const cachedCreatorPin = lastName ? (getSavedPins()[lastName] || '') : '';
 
   const formattedAttendees = attendeesInput.map(a => {
     const trimmed = a.name.trim();
@@ -941,6 +945,7 @@ export async function submitBatchAttendance(
         date,
         attendees: formattedAttendees,
         pin: trimmedPin,
+        creator_pin: cachedCreatorPin || undefined,
         creator_name: lastName,
         my_name: lastName,
         refresh_cipher: cipher,
@@ -1065,6 +1070,7 @@ export async function cancelAttendance(
   const pinHash = trimmedPin && trimmedPin.length >= 4 ? await hashPin(trimmedPin) : 'admin_bypass';
   const cipher = localStorage.getItem('google_refresh_cipher');
   const lastName = getLastAttendeeName();
+  const cachedCreatorPin = lastName ? (getSavedPins()[lastName] || '') : '';
 
   scheduleMutationSeq++;
   activeMutationsCount++;
@@ -1079,6 +1085,7 @@ export async function cancelAttendance(
         date,
         name: trimmedName,
         pin: trimmedPin,
+        creator_pin: cachedCreatorPin || undefined,
         creator_name: lastName,
         my_name: lastName,
         refresh_cipher: cipher,

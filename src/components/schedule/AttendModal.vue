@@ -36,6 +36,16 @@ const isMultiSelectMode = computed(() => {
   return isCreatorAddMode.value && !props.targetAttendeeName;
 });
 
+const isCreatorManagingOther = computed(() => {
+  if (props.isAdmin) return false;
+  const isCreator = !!(props.isManager || isCreatorAddMode.value);
+  if (!isCreator) return false;
+  if (isMultiSelectMode.value) return true;
+  const target = selectedName.value.trim();
+  const me = (props.myAttendeeName || '').trim();
+  return !target || (!!me && target !== me);
+});
+
 const isOvernightAllowed = computed(() => {
   if (!props.dayItem) return true;
   if (props.dayItem.adminSessionType === 'day') return false;
@@ -931,11 +941,11 @@ const handleCancel = () => {
           <div class="form-group">
             <div class="label-with-tip">
               <label class="form-label">
-                {{ isCreatorAddMode ? '참가자 확인 PIN (4~8자리)' : '확인 PIN (4~8자리)' }}
+                {{ isCreatorManagingOther ? '개설자 확인 PIN (4~8자리)' : '확인 PIN (4~8자리)' }}
                 <span v-if="isAdmin" class="admin-no-pin-badge">관리자 (PIN 불필요)</span>
               </label>
-              <span v-if="!isAdmin && isCreatorAddMode" class="input-tip">
-                참가자가 직접 수정/취소 시 사용
+              <span v-if="isCreatorManagingOther" class="input-tip">
+                개설자 권한 확인용 (참가자 개인 PIN은 유지됩니다)
               </span>
             </div>
             <input
@@ -947,7 +957,7 @@ const handleCancel = () => {
               :class="{ 'input-disabled-admin': isAdmin }"
               v-model="pin"
               :disabled="isAdmin"
-              :placeholder="isAdmin ? '관리자 권한 (PIN 불필요)' : '••••'"
+              :placeholder="isAdmin ? '관리자 권한 (PIN 불필요)' : (isCreatorManagingOther ? '개설자 PIN (로그인된 경우 생략 가능)' : '••••')"
             />
           </div>
 
