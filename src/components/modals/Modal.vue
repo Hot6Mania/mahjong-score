@@ -66,6 +66,8 @@ interface Props {
   chartRecords?: any,
   showConfirm: (message: string) => Promise<boolean>,
   currentSessionSheetName?: string,
+  googleSessions?: string[],
+  backupRefreshNonce?: number,
   isSessionClosed?: boolean,
   eventMatchLabel?: string,
   eventLocale?: 'en' | 'ja' | 'ko',
@@ -110,12 +112,22 @@ type Emits = {
   (e: 'sync-local-to-google'): void,
   (e: 'start-new-day'): void,
   (e: 'invalidate-game', index: number): void,
+  (e: 'toggle-exclude-sync', index: number): void,
   (e: 'load-existing-session', cleanTitle: string): void,
   (e: 'open-choose-session-popup'): void,
   (e: 'click-game', index: number): void,
   (e: 'add-manual-game', results: any[]): void,
   (e: 'move-game', index: number, direction: 'up' | 'down'): void,
   (e: 'add-backup-game-to-current', game: any): void,
+  (e: 'restore-auto-backup-to-board', backup: any): void,
+  (e: 'delete-game-from-sheets', payload: {
+    gameId: string;
+    sessionTitle: string;
+    removeFromLocalHistory?: boolean;
+    keepInLocalAsExcluded?: boolean;
+    gameSnapshot?: any;
+  }): void,
+  (e: 'restore-sheet-delete-snapshot', snapshot: any): void,
   (e: 'restore-session-backup', backup: any): void,
   (e: 'manual-backup-session'): void,
   (e: 'sync-all-ratings'): void,
@@ -1042,7 +1054,9 @@ const getSignColor = (sign: number, x: boolean) => {
       :todayMembers="googleInfo.todayMembers"
       :players="players"
       :history="todayGamesHistory"
+      :isGoogleLoggedIn="Boolean(googleInfo.isLoggedIn && googleInfo.spreadsheetId)"
       @invalidate-game="(idx) => emit('invalidate-game', idx)"
+      @toggle-exclude-sync="(idx) => emit('toggle-exclude-sync', idx)"
       @click-game="(idx) => emit('click-game', idx)"
       @show-modal="(type, status?) => emit('show-modal', type, status)"
       @move-game="(idx, dir) => emit('move-game', idx, dir)"
@@ -1072,8 +1086,17 @@ const getSignColor = (sign: number, x: boolean) => {
   <div v-else-if="modalInfo.type==='backup_archive'" class="modal_content" @click.stop>
     <ModalBackupArchive
       :google-info="googleInfo"
+      :initial-tab="modalInfo.status"
+      :current-session-sheet-name="currentSessionSheetName"
+      :google-sessions="googleSessions && googleSessions.length > 0 ? googleSessions : validGoogleSessions"
+      :today-games-history="todayGamesHistory"
+      :backup-refresh-nonce="backupRefreshNonce"
+      :show-confirm="showConfirm"
       @show-modal="(type, status?) => emit('show-modal', type, status)"
       @add-backup-game-to-current="(game) => emit('add-backup-game-to-current', game)"
+      @restore-auto-backup-to-board="(backup) => emit('restore-auto-backup-to-board', backup)"
+      @delete-game-from-sheets="(payload) => emit('delete-game-from-sheets', payload)"
+      @restore-sheet-delete-snapshot="(snapshot) => emit('restore-sheet-delete-snapshot', snapshot)"
       @restore-session-backup="(backup) => emit('restore-session-backup', backup)"
       @manual-backup-session="() => emit('manual-backup-session')"
     />
@@ -1361,6 +1384,16 @@ const getSignColor = (sign: number, x: boolean) => {
           title="역대 모든 경기(1~8회 레거시 + 9회 이후 전체)를 순차 재계산하여 '레이팅' 시트에 전체 동기화합니다"
         >
           레이팅 전수 동기화
+        </button>
+        <!-- 시트 특정 대국 관리 / 안전 제거 버튼 -->
+        <button
+          v-if="googleInfo.isLoggedIn && googleInfo.spreadsheetId"
+          type="button"
+          @click.stop="emit('show-modal', 'backup_archive', 'sheet_games')"
+          class="btn-manage-sheet-games"
+          title="구글 시트 3곳(전체 국별기록, 회차 데이터, 회차 raw)에서 특정 대국을 안전하게 제거하고 연관 데이터를 정리합니다"
+        >
+          시트 대국 관리 / 제거
         </button>
         <!-- 로그인 유지 체크박스 -->
         <div v-if="!googleInfo.isLoggedIn" class="keep_login_wrapper">
@@ -2209,6 +2242,40 @@ const getSignColor = (sign: number, x: boolean) => {
 :global(.dark) .btn-sync-ratings:hover {
   background-color: #6366f1;
   border-color: #818cf8;
+  color: #ffffff !important;
+}
+
+.btn-manage-sheet-games {
+  width: 100%;
+  padding: 9px 8px;
+  font-size: 13px;
+  font-weight: bold;
+  border: 1px solid #b91c1c;
+  background-color: #dc2626;
+  color: #ffffff !important;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: inherit;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
+}
+.btn-manage-sheet-games:hover {
+  background-color: #b91c1c;
+  border-color: #991b1b;
+  color: #ffffff !important;
+}
+:global(.dark) .btn-manage-sheet-games {
+  background-color: #dc2626;
+  border-color: #ef4444;
+  color: #ffffff !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+:global(.dark) .btn-manage-sheet-games:hover {
+  background-color: #ef4444;
+  border-color: #f87171;
   color: #ffffff !important;
 }
 

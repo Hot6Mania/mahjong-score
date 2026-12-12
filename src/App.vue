@@ -30,7 +30,19 @@ import {
   type CompactRoundRecords,
   type LiveTableState,
 } from "@/utils/knuNpmScoring"
-import { initGapi, initGis, initGisCodeClient, loginGoogle, loginGoogleWithCode, logoutGoogle, setGapiAccessToken, canUseGoogleRedirectFlow, shouldPreferGoogleRedirectFlow, hasPendingOAuthRedirectParams, startGoogleRedirectLogin, consumeGoogleRedirectCallback, fetchMemberList, fetchSessionMembers, saveSessionMembers, updateSessionMemberPoints, createSessionSheetIfNotExist, appendRoundRecords, appendSessionSummaryRecords, upsertSessionUmaHistory, getNextSessionSheetName, compareSessionDesc, addNewMembersToDb, deleteMemberFromDb, fetchMemberStats, verifySpreadsheetStructures, refreshAccessTokenViaWorker, migrateSessionSheetToNewMembers, backupSessionSheet, restoreSessionSheetFromBackup, syncSessionUmaToStatsSheet, syncStatsSheetFormatting, expandSessionSheetRowsIfNeeded, fetchRatingsFromSheet, updateMatchRatingsInSheet, recalculateAndSyncAllRatings, notifyWorkerCacheInvalidate, syncGamesToKmlViaWorker, isGoogleAuthError, isGoogleQuotaError, getSpreadsheetMetadataCached, batchGetSheetValues, getSheetValuesWithRetry, type SessionMigrationBackup, type KmlSyncGameInput } from "@/utils/googleSheets"
+import { initGapi, initGis, initGisCodeClient, loginGoogle, loginGoogleWithCode, logoutGoogle, setGapiAccessToken, canUseGoogleRedirectFlow, shouldPreferGoogleRedirectFlow, hasPendingOAuthRedirectParams, startGoogleRedirectLogin, consumeGoogleRedirectCallback, fetchMemberList, fetchSessionMembers, saveSessionMembers, updateSessionMemberPoints, createSessionSheetIfNotExist, appendRoundRecords, appendSessionSummaryRecords, upsertSessionUmaHistory, deleteGameFromSheets, restoreDeletedGameSnapshotToSheets, getNextSessionSheetName, compareSessionDesc, addNewMembersToDb, deleteMemberFromDb, fetchMemberStats, verifySpreadsheetStructures, refreshAccessTokenViaWorker, migrateSessionSheetToNewMembers, backupSessionSheet, restoreSessionSheetFromBackup, syncSessionUmaToStatsSheet, syncStatsSheetFormatting, expandSessionSheetRowsIfNeeded, fetchRatingsFromSheet, updateMatchRatingsInSheet, recalculateAndSyncAllRatings, notifyWorkerCacheInvalidate, syncGamesToKmlViaWorker, isGoogleAuthError, isGoogleQuotaError, getSpreadsheetMetadataCached, batchGetSheetValues, getSheetValuesWithRetry, type SessionMigrationBackup, type KmlSyncGameInput } from "@/utils/googleSheets"
+import {
+  CURRENT_GAME_BACKUP_ID_KEY,
+  ensureGameInPermanentBackup,
+  generateAutoBackupId,
+  getGameIdFromTimestamp,
+  markAutoBackupAsRecorded,
+  resolveNonCollidingTimestamp,
+  upsertAutoGameBackup,
+  type AutoBackupReason,
+  type AutoGameBackupEntry,
+  type SheetDeleteSnapshot,
+} from "@/utils/localGameBackup"
 import { calculateMatchRatings, normalizeRatingPlayerName, type PlayerRating, type MatchDeltaResult } from "@/utils/ratingEngine"
 import { fetchPublicRatings } from "@/services/publicStatsService"
 import type { GoogleInfo, Player as PlayerInterface, Option as OptionType, Records as RecordsType, PanelInfo as PanelInfoType } from "@/types/types.d"
@@ -489,12 +501,18 @@ onUnmounted(() => {
     eventLiveRetryTimer = null;
   }
   if (unsubscribeEventTimerBroadcast) unsubscribeEventTimerBroadcast();
+  if (autoBackupPeriodicTimer) {
+    clearInterval(autoBackupPeriodicTimer);
+    autoBackupPeriodicTimer = null;
+  }
   if (typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', handleEventScorerWakeSync);
+    document.removeEventListener('visibilitychange', handleVisibilityAutoBackup);
   }
   if (typeof window !== 'undefined') {
     window.removeEventListener('focus', handleEventScorerWakeSync);
     window.removeEventListener('online', handleEventScorerOnlineSync);
+    window.removeEventListener('pagehide', handlePageHideAutoBackup);
   }
 });
 
@@ -1071,6 +1089,134 @@ const isGameFinished = computed(() => {
 // 현재 대국 결과 기록 여부
 const isGameSaved = ref(localStorage.getItem("is_game_saved") === "true");
 
+// 미기록 대국 유실 방지용 자동 백업 상태 (1대국 1슬롯 Upsert)
+const currentGameAutoBackupId = ref<string>(localStorage.getItem(CURRENT_GAME_BACKUP_ID_KEY) || "");
+const backupRefreshNonce = ref(0);
+let autoBackupPeriodicTimer: ReturnType<typeof setInterval> | null = null;
+let lastAutoBackupHash = "";
+
+// 총 우마 X 버튼 클릭 시 구글 연동 상태 3-옵션 제거 선택 다이얼로그 상태
+const invalidateDialog = reactive<{
+  isOpen: boolean;
+  index: number;
+  game: any | null;
+}>({
+  isOpen: false,
+  index: -1,
+  game: null,
+});
+
+const computeCurrentStandingsResults = () => {
+  const oka = (option.returnScore * 4 - option.startingScore * 4) / 1000;
+  const playerRanks = players.map((p, idx) => {
+    const myScore = p.displayScore;
+    return players.filter((x, j) => {
+      if (x.displayScore > myScore) return true;
+      if (option.sekiOrder && x.displayScore === myScore && j < idx) return true;
+      return false;
+    }).length + 1;
+  });
+
+  return players.map((p, idx) => {
+    let myScore = p.displayScore;
+    const rank = playerRanks[idx];
+    const tiedIndices = option.sekiOrder
+      ? [idx]
+      : players.map((_, j) => j).filter((j) => playerRanks[j] === rank);
+    const cnt = tiedIndices.length;
+    const posInGroup = Math.max(0, tiedIndices.indexOf(idx));
+
+    let umaSum = 0;
+    for (let i = 0; i < cnt; i++) {
+      umaSum += Number(option.rankUma[rank + i - 1]);
+    }
+    if (rank === 1) {
+      umaSum += oka;
+      if (option.riichiPayout && panelInfo.riichi > 0) {
+        const riichiShares = distributeLeftoverRiichi(panelInfo.riichi, cnt);
+        myScore += riichiShares[posInGroup] ?? 0;
+      }
+    }
+    const umaShares = splitPointTenths(umaSum, cnt);
+    const uma = umaShares[posInGroup] ?? 0;
+    const point = parseFloat(((myScore - option.returnScore) / 1000 + uma).toFixed(1));
+
+    return {
+      name: p.name,
+      score: myScore,
+      uma: point,
+      rank,
+    };
+  });
+};
+
+const buildBoardStateHash = () => {
+  const scoresPart = players.map((p) => `${p.name}:${p.displayScore}:${p.wind}:${p.isRiichi ? 1 : 0}`).join("|");
+  return `${records.time.length}|${panelInfo.wind}${panelInfo.round}-${panelInfo.renchan}-${panelInfo.riichi}|${isGameFinished.value ? 1 : 0}|${isGameSaved.value ? 1 : 0}|${scoresPart}`;
+};
+
+const captureCurrentGameAutoBackup = (reason: AutoBackupReason) => {
+  if (isEventMode.value) return;
+  // 최소 1국 이상 진행된 대국만 백업 (초기 동1국 빈 판 제외)
+  if (!records.time || records.time.length <= 1) return;
+
+  const stateHash = buildBoardStateHash();
+  if (reason === "periodic" && stateHash === lastAutoBackupHash) {
+    return;
+  }
+
+  try {
+    if (!currentGameAutoBackupId.value) {
+      currentGameAutoBackupId.value = generateAutoBackupId();
+      localStorage.setItem(CURRENT_GAME_BACKUP_ID_KEY, currentGameAutoBackupId.value);
+    }
+
+    const roundsCount = Math.max(0, (records.riichi?.length || 1) - 1);
+    let lastRoundLabel = `${panelInfo.wind}${panelInfo.round}局 ${panelInfo.renchan}本場`;
+    if (isGameFinished.value) {
+      const lastRecordedRound = records.time.length >= 2 ? records.time[records.time.length - 2] : "";
+      lastRoundLabel = lastRecordedRound ? `${lastRecordedRound} (종료)` : "대국 종료";
+    } else if (records.time.length >= 2 && records.time[records.time.length - 2]) {
+      lastRoundLabel = `${records.time[records.time.length - 2]} → ${panelInfo.wind}${panelInfo.round}局 ${panelInfo.renchan}本場`;
+    }
+
+    const nowIso = new Date().toISOString();
+    const entry: AutoGameBackupEntry = {
+      autoBackupId: currentGameAutoBackupId.value,
+      timestamp: nowIso,
+      updatedAt: nowIso,
+      sessionName: currentSessionSheetName.value || "",
+      roundsCount,
+      lastRoundLabel,
+      isFinished: Boolean(isGameFinished.value),
+      isRecorded: Boolean(isGameSaved.value),
+      backupReason: reason,
+      results: computeCurrentStandingsResults(),
+      playerNames: players.map((p) => p.name),
+      records: JSON.parse(JSON.stringify(records)),
+      playersSnapshot: JSON.parse(JSON.stringify(players)),
+      panelInfoSnapshot: JSON.parse(JSON.stringify(panelInfo)),
+      riichiOrderSnapshot: [...riichiOrder.value],
+    };
+
+    upsertAutoGameBackup(entry, 30);
+    lastAutoBackupHash = stateHash;
+    backupRefreshNonce.value++;
+  } catch (e) {
+    console.warn("로컬 자동 백업 저장 실패:", e);
+  }
+};
+
+const handleVisibilityAutoBackup = () => {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    captureCurrentGameAutoBackup("visibility");
+  }
+};
+
+const handlePageHideAutoBackup = () => {
+  captureCurrentGameAutoBackup("visibility");
+};
+
 const animateRank = ref(false);
 const activeGapSeat = ref<string | null>(null);
 const isPanelMenuOpen = ref(false);
@@ -1423,6 +1569,19 @@ onMounted(async () => {
   };
   window.addEventListener('mahjong_admin_auth_changed', handleAuthSync);
   window.addEventListener('storage', handleAuthSync);
+
+  // 미기록/진행중 대국 유실 방지용 주기적(30초) + 백그라운드 전환 시 자동 백업 등록
+  if (!isEventMode.value) {
+    if (records.time.length > 1) {
+      captureCurrentGameAutoBackup('periodic');
+    }
+    if (autoBackupPeriodicTimer) clearInterval(autoBackupPeriodicTimer);
+    autoBackupPeriodicTimer = setInterval(() => {
+      captureCurrentGameAutoBackup('periodic');
+    }, 30_000);
+    document.addEventListener('visibilitychange', handleVisibilityAutoBackup);
+    window.addEventListener('pagehide', handlePageHideAutoBackup);
+  }
 })
 
 
@@ -1752,6 +1911,11 @@ const calculateScore = (who: number) => {
 
 /**동1국 처음으로 리셋*/
 const resetAll = () => {
+  // 기록/동기화 없이 다음 대국이나 리셋으로 넘어가더라도 유실되지 않도록 직전 보드 상태를 자동 백업
+  if (!isEventMode.value && records.time.length > 1) {
+    captureCurrentGameAutoBackup('before_reset');
+  }
+
   let allWinds=["東", "南", "西", "北"];
   while (1<records.time.length){ // 점수기록 지우기
     records.time.pop();
@@ -1793,6 +1957,11 @@ const resetAll = () => {
   lastGameRatingDeltas.value = null;
   localStorage.removeItem("is_game_saved");
   localStorage.removeItem("last_game_rating_deltas");
+
+  // 다음 대국을 위한 자동 백업 슬롯 ID 초기화
+  currentGameAutoBackupId.value = "";
+  lastAutoBackupHash = "";
+  localStorage.removeItem(CURRENT_GAME_BACKUP_ID_KEY);
 }
 
 /**모달 창 켜기*/
@@ -1802,6 +1971,20 @@ const showModal = (type: string, status?: string) => {
   if (type === 'result_chart') {
     chartPlayers.value = players.map(p => ({ name: p.name }));
     chartRecords.value = JSON.parse(JSON.stringify(records));
+  }
+
+  if (type === 'result_sheet' && !isEventMode.value && records.time.length > 1) {
+    captureCurrentGameAutoBackup('result');
+  }
+
+  if (
+    type === 'backup_archive' &&
+    status === 'sheet_games' &&
+    googleInfo.isLoggedIn &&
+    googleInfo.spreadsheetId &&
+    validGoogleSessions.value.length === 0
+  ) {
+    loadGoogleSessions().catch(() => {});
   }
   
   Object.assign(modalInfo, {
@@ -2316,6 +2499,9 @@ const saveRound = () => {
   // 리치 선언 순서 초기화
   riichiOrder.value = [];
 
+  // 국 기록 직후 동기적으로 1차 자동 백업 (애니메이션 중 앱 종료 대비)
+  captureCurrentGameAutoBackup('round');
+
   // 점수 변동 이펙트 애니메이션 실행 (완료 후 연장/서입/게임 종료 분기 수행)
   changeScores(targetRiichi, () => {
     // 0) 촌보(Chombo) 무효국 처리: 없었던 판으로 간주하므로 국, 오야, 본장 고정 및 게임 종료 조건(들통 포함) 일체 적용 배제!
@@ -2480,6 +2666,8 @@ const saveRound = () => {
         }
       }
     }
+    // 점수·국·본장 전환이 완료된 최종 상태로 자동 백업 갱신
+    captureCurrentGameAutoBackup('round');
   });
 
   players.forEach((x) => {
@@ -2567,6 +2755,8 @@ const rollbackRecord = (idx: number) => {
   if (isEventMode.value && activeEventMatch.value) {
     persistEventScorerSessionToLocal();
     syncEventLiveCheckpoint(false);
+  } else if (records.time.length > 1) {
+    captureCurrentGameAutoBackup('rollback');
   }
   hideModal(); // 모달 창 끄기
 }
@@ -3849,6 +4039,10 @@ const saveGameToSheet = async (silent: boolean = false, skipSheetRatingUpdate: b
     todayGamesHistory.push(newGame);
     localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
     saveToPermanentBackup(newGame);
+    if (currentGameAutoBackupId.value) {
+      markAutoBackupAsRecorded(currentGameAutoBackupId.value, newGame.timestamp);
+      backupRefreshNonce.value++;
+    }
 
     // 오픈스킬 레이팅 계산 및 실시간 반영
     let ratingDeltaSummary = "";
@@ -4055,9 +4249,14 @@ const syncLocalDataToGoogle = async (skipConfirm: boolean = false): Promise<bool
     // B. 신규 대국 필터링 및 Tidy 국별 데이터 조립
     const allRoundRows: any[][] = [];
     let skipCount = 0;
+    let excludedCount = 0;
     let newGamesCount = 0;
 
     todayGamesHistory.forEach(game => {
+      if (game.excludeFromSync) {
+        excludedCount++;
+        return;
+      }
       const gameId = new Date(game.timestamp).getTime().toString();
       if (uploadedGameIds.has(gameId)) {
         skipCount++;
@@ -4232,6 +4431,7 @@ const syncLocalDataToGoogle = async (skipConfirm: boolean = false): Promise<bool
       // 오늘의 멤버 누적 포인트 가산 업데이트
       const deltaMap: Record<string, number> = {};
       todayGamesHistory.forEach(game => {
+        if (game.excludeFromSync) return;
         const gameId = new Date(game.timestamp).getTime().toString();
         if (uploadedGameIds.has(gameId)) return;
         game.results.forEach((r: any) => {
@@ -4261,6 +4461,7 @@ const syncLocalDataToGoogle = async (skipConfirm: boolean = false): Promise<bool
       // 1-3. 회차별 가로 대국 요약 데이터 (raw)
       const summaryRows: any[][] = [];
       todayGamesHistory.forEach(game => {
+        if (game.excludeFromSync) return;
         const gameId = new Date(game.timestamp).getTime().toString();
         const timestamp = new Date(game.timestamp).toLocaleString('ko-KR');
         if (uploadedGameIds.has(gameId)) return;
@@ -4299,10 +4500,15 @@ const syncLocalDataToGoogle = async (skipConfirm: boolean = false): Promise<bool
       }
       syncProgress.value = 95;
 
+      const effectiveSessionGameCount = Math.max(
+        todayGamesHistory.filter((g: any) => !g.excludeFromSync).length,
+        (existingRawSummaryCount || 0) + summaryRows.length
+      );
+
       // [5] 20회전 초과 시 회차 시트 10회전 단위 자동 확장 및 수식($B$45 -> $B$65 등) 일괄 갱신
       try {
-        if (todayGamesHistory.length > 20) {
-          await expandSessionSheetRowsIfNeeded(googleInfo.spreadsheetId, sessionSheetName, todayGamesHistory.length);
+        if (effectiveSessionGameCount > 20) {
+          await expandSessionSheetRowsIfNeeded(googleInfo.spreadsheetId, sessionSheetName, effectiveSessionGameCount);
         }
       } catch (expErr) {
         console.warn("회차 시트 자동 확장 중 오류:", expErr);
@@ -4310,7 +4516,7 @@ const syncLocalDataToGoogle = async (skipConfirm: boolean = false): Promise<bool
 
       // [6] '통계' 시트(gid=0) 최종우마 VLOOKUP 무결성 자동 연동
       try {
-        await syncSessionUmaToStatsSheet(googleInfo.spreadsheetId, sessionSheetName, googleInfo.todayMembers, todayGamesHistory.length);
+        await syncSessionUmaToStatsSheet(googleInfo.spreadsheetId, sessionSheetName, googleInfo.todayMembers, effectiveSessionGameCount);
       } catch (statsSyncErr) {
         console.warn("'통계' 시트 최종우마 동기화 중 오류:", statsSyncErr);
       }
@@ -4338,20 +4544,24 @@ const syncLocalDataToGoogle = async (skipConfirm: boolean = false): Promise<bool
       // [7] KML 기록 시스템(kml.or.kr/stat255) 신규 대국 자동 동기화 (Worker KV 중복 방지 보장)
       try {
         const kmlGamesPayload: KmlSyncGameInput[] = todayGamesHistory
-          .filter((game: any) => Array.isArray(game?.results) && game.results.length === 4)
-          .map((game: any) => ({
-            gameId: new Date(game.timestamp).getTime().toString(),
-            sessionName: sessionSheetName,
-            timestamp: game.timestamp,
-            gameLength: 1, // 1: 남장(반장전, 0=동장, 1=남장, 2=서장, 3=전장)
-            commonPoint: 0,
-            players: game.results.slice(0, 4).map((r: any, idx: number) => ({
+          .filter((game: any) => !game?.excludeFromSync && Array.isArray(game?.results) && game.results.length === 4)
+          .map((game: any) => {
+            const pList = game.results.slice(0, 4).map((r: any, idx: number) => ({
               name: String(r?.name || '').trim(),
               score: Number(r?.score || 0),
               wind: idx, // 0: 동, 1: 남, 2: 서, 3: 북
               rank: Number(r?.rank || idx + 1),
-            })),
-          }));
+            }));
+            const sum = pList.reduce((acc: number, p: any) => acc + p.score, 0);
+            return {
+              gameId: new Date(game.timestamp).getTime().toString(),
+              sessionName: sessionSheetName,
+              timestamp: game.timestamp,
+              gameLength: 1, // 1: 남장(반장전, 0=동장, 1=남장, 2=서장, 3=전장)
+              commonPoint: sum < 100000 ? 100000 - sum : 0,
+              players: pList,
+            };
+          });
         if (kmlGamesPayload.length > 0) {
           await syncGamesToKmlViaWorker(kmlGamesPayload);
         }
@@ -4391,25 +4601,29 @@ const syncLocalDataToGoogle = async (skipConfirm: boolean = false): Promise<bool
       }
       syncProgress.value = 100;
 
-      if (skipCount > 0) {
+      if (skipCount > 0 || excludedCount > 0) {
         // 시트에는 이미 올라갔으나 KML에 미등록된 대국이 있을 경우를 대비해 보충 동기화
         let kmlUploaded = 0;
         try {
           const kmlGamesPayload: KmlSyncGameInput[] = todayGamesHistory
-            .filter((game: any) => Array.isArray(game?.results) && game.results.length === 4)
-            .map((game: any) => ({
-              gameId: new Date(game.timestamp).getTime().toString(),
-              sessionName: sessionSheetName,
-              timestamp: game.timestamp,
-              gameLength: 1, // 1: 남장(반장전, 0=동장, 1=남장, 2=서장, 3=전장)
-              commonPoint: 0,
-              players: game.results.slice(0, 4).map((r: any, idx: number) => ({
+            .filter((game: any) => !game?.excludeFromSync && Array.isArray(game?.results) && game.results.length === 4)
+            .map((game: any) => {
+              const pList = game.results.slice(0, 4).map((r: any, idx: number) => ({
                 name: String(r?.name || '').trim(),
                 score: Number(r?.score || 0),
                 wind: idx,
                 rank: Number(r?.rank || idx + 1),
-              })),
-            }));
+              }));
+              const sum = pList.reduce((acc: number, p: any) => acc + p.score, 0);
+              return {
+                gameId: new Date(game.timestamp).getTime().toString(),
+                sessionName: sessionSheetName,
+                timestamp: game.timestamp,
+                gameLength: 1, // 1: 남장(반장전, 0=동장, 1=남장, 2=서장, 3=전장)
+                commonPoint: sum < 100000 ? 100000 - sum : 0,
+                players: pList,
+              };
+            });
           if (kmlGamesPayload.length > 0) {
             const kmlRes = await syncGamesToKmlViaWorker(kmlGamesPayload);
             kmlUploaded = kmlRes.uploadedCount || 0;
@@ -4591,7 +4805,9 @@ const loadExistingSession = async (cleanTitle: string) => {
       return;
     }
 
-    // 0. 로컬에 남아있던 이전 대국 이력 및 캐시 일체 싹 비워버리기 (일괄 동기화 에러 차단)
+    // 0. 로컬에 남아있던 이전 대국 이력을 영구 백업 보관소에 안전 보존한 뒤 캐시 초기화
+    todayGamesHistory.forEach((g: any) => ensureGameInPermanentBackup(g));
+    backupRefreshNonce.value++;
     todayGamesHistory.length = 0;
     localStorage.removeItem("today_games_history");
 
@@ -5015,6 +5231,10 @@ const startNewDay = async () => {
   const isConfirmed = await showConfirm("로컬에 기록된 오늘 하루의 점수 및 명단 세션이 완전히 초기화됩니다. 새로운 회차를 시작하시겠습니까?");
   if (!isConfirmed) return;
 
+  // 로컬 초기화 전 기존 기록은 영구 백업 보관소에 안전 보관
+  todayGamesHistory.forEach((g: any) => ensureGameInPermanentBackup(g));
+  backupRefreshNonce.value++;
+
   // 로컬 초기화
   localStorage.removeItem("today_members");
   localStorage.removeItem("today_members_points");
@@ -5035,18 +5255,8 @@ const startNewDay = async () => {
   showModal('choose_seat');
 };
 
-// 회차 대국 기록 무효 처리 (삭제 및 누적 점수 재계산)
-const invalidateGame = async (index: number) => {
-  const confirmInvalidate = await showConfirm(`${index + 1}회전 대국 기록을 무효(삭제) 처리하시겠습니까?`);
-  if (!confirmInvalidate) return;
-
-  if (index < 0 || index >= todayGamesHistory.length) return;
-
-  // 1. 반응형 배열 및 로컬스토리지에서 삭제
-  todayGamesHistory.splice(index, 1);
-  localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
-
-  // 2. localPoints 누적 점수 전체 재계산
+// localPoints 누적 점수 전체 재계산 공용 헬퍼
+const recalculateLocalPointsFromHistory = () => {
   Object.keys(localPoints).forEach(key => {
     localPoints[key] = 0;
   });
@@ -5060,8 +5270,318 @@ const invalidateGame = async (index: number) => {
     }
   });
   localStorage.setItem("today_members_points", JSON.stringify(localPoints));
+};
 
-  alert(`${index + 1}회전 대국 기록이 무효 처리되었습니다.`);
+// 로컬 총 우마 목록에서만 특정 대국 제거 (영구 백업 보관소에는 항상 보존)
+const removeGameFromLocalHistoryOnly = (index: number, silent = false) => {
+  if (index < 0 || index >= todayGamesHistory.length) return;
+  const target = todayGamesHistory[index];
+  if (target) {
+    ensureGameInPermanentBackup(target);
+    backupRefreshNonce.value++;
+  }
+  todayGamesHistory.splice(index, 1);
+  localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
+  recalculateLocalPointsFromHistory();
+  if (!silent) {
+    triggerToast(`${index + 1}회전 대국이 총 우마에서 제거되었습니다. (백업 보관소 유지)`);
+  }
+};
+
+// 구글 시트 3곳 + 통계 헤더 + 레이팅 + KML + 캐시 일괄 제거 (로컬 백업 보관소는 항상 보존)
+const handleDeleteGameFromSheets = async (payload: {
+  gameId: string;
+  sessionTitle: string;
+  removeFromLocalHistory?: boolean;
+  keepInLocalAsExcluded?: boolean;
+  gameSnapshot?: any;
+  localIndex?: number;
+}): Promise<boolean> => {
+  const cleanGameId = String(payload.gameId || "").trim();
+  if (!cleanGameId) return false;
+  if (!googleInfo.isLoggedIn || !googleInfo.spreadsheetId) {
+    alert("구글 로그인 및 스프레드시트 연동이 필요합니다.");
+    return false;
+  }
+
+  try {
+    await ensureValidToken();
+  } catch (authErr) {
+    console.warn("시트 대국 제거 중 토큰 만료:", authErr);
+    const confirmLogin = await showConfirm("구글 로그인 세션이 만료되었습니다.\n다시 로그인하시겠습니까?");
+    if (confirmLogin) {
+      isManualLogin.value = false;
+      googleLogin();
+    }
+    return false;
+  }
+
+  // 1. 시트 삭제 직전, 로컬 영구 백업 보관소에 해당 대국 스냅샷을 선행 보존 (절대 유실 방지)
+  const matchedLocalIdx =
+    typeof payload.localIndex === "number" &&
+    payload.localIndex >= 0 &&
+    payload.localIndex < todayGamesHistory.length
+      ? payload.localIndex
+      : todayGamesHistory.findIndex((g: any) => getGameIdFromTimestamp(g?.timestamp) === cleanGameId);
+
+  const snapshotSource =
+    (matchedLocalIdx !== -1 ? todayGamesHistory[matchedLocalIdx] : null) || payload.gameSnapshot;
+  if (snapshotSource) {
+    ensureGameInPermanentBackup(snapshotSource, {
+      isSheetDeletedBackup: true,
+      deletedFromSheetAt: new Date().toISOString(),
+      deletedFromSheetSession: payload.sessionTitle || currentSessionSheetName.value || "",
+    });
+    backupRefreshNonce.value++;
+  }
+
+  isSaving.value = true;
+  syncProgress.value = 5;
+  syncLoaderTitle.value = "구글 시트에서 대국 기록 안전 제거 중...";
+
+  try {
+    const res = await deleteGameFromSheets(
+      googleInfo.spreadsheetId,
+      cleanGameId,
+      snapshotSource?.timestamp,
+      {
+        sessionTitle: payload.sessionTitle || currentSessionSheetName.value || undefined,
+        recalculateRatings: true,
+        deleteFromKml: true,
+        updateStatsHeader: true,
+        onProgress: (pct, msg) => {
+          syncProgress.value = pct;
+          syncLoaderTitle.value = msg;
+        },
+      }
+    );
+
+    // 2. 레이팅 및 전체 스탯 로컬 캐시 갱신
+    if (res.ratingsRecalculated && res.updatedRatings && Object.keys(res.updatedRatings).length > 0) {
+      ratingsMap.value = res.updatedRatings;
+      localStorage.setItem("mahjong_ratings", JSON.stringify(res.updatedRatings));
+      players.forEach((p) => {
+        const pNorm = normalizeRatingPlayerName(p.name);
+        const matched =
+          res.updatedRatings![p.name] ||
+          Object.values(res.updatedRatings!).find((r) => normalizeRatingPlayerName(r.name) === pNorm);
+        if (matched) {
+          p.rating = matched.ordinal;
+        }
+      });
+    }
+    try {
+      const stats = await fetchMemberStats(googleInfo.spreadsheetId, true);
+      if (stats.length > 0) googleMemberStats.value = stats;
+    } catch (_) {}
+
+    // 3. 로컬 총 우마 반영 (백업 보관소는 항상 유지)
+    if (matchedLocalIdx !== -1) {
+      if (payload.removeFromLocalHistory) {
+        todayGamesHistory.splice(matchedLocalIdx, 1);
+        localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
+        recalculateLocalPointsFromHistory();
+      } else if (payload.keepInLocalAsExcluded) {
+        todayGamesHistory[matchedLocalIdx].excludeFromSync = true;
+        todayGamesHistory[matchedLocalIdx].sheetDeletedAt = new Date().toISOString();
+        localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
+      }
+    }
+
+    syncProgress.value = 100;
+    backupRefreshNonce.value++;
+
+    const totalDeleted = res.globalDeletedRows + res.sessionDataDeletedRows + res.rawDeletedRows;
+    if (totalDeleted === 0) {
+      triggerToast("시트에 일치하는 대국 기록이 없었습니다. (로컬 백업 유지)", "info");
+    } else {
+      const parts = [
+        `전체기록 ${res.globalDeletedRows}행`,
+        `회차데이터 ${res.sessionDataDeletedRows}행`,
+        `raw ${res.rawDeletedRows}건`,
+      ];
+      if (res.ratingsRecalculated) parts.push("레이팅 재계산");
+      if (res.kmlDeleted) parts.push("KML 삭제");
+      else if (res.kmlError) parts.push("⚠ KML 삭제 실패(확인 필요)");
+      if (res.sheetBackupLogged) parts.push("시트 백업로그 보관");
+      triggerToast(`시트 대국 제거 완료 (${parts.join(" · ")}) — 언제든 Undo 복구 가능`, res.kmlError ? "error" : "success");
+    }
+    return true;
+  } catch (err) {
+    console.error("구글 시트 대국 제거 실패:", err);
+    if (isGoogleAuthError(err)) {
+      triggerToast("시트 제거 실패: 로그인 세션 만료. 재로그인 후 다시 시도해 주세요.");
+    } else if (isGoogleQuotaError(err)) {
+      triggerToast("구글 시트 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.");
+    }
+    backupRefreshNonce.value++;
+    showErrorModal("구글 시트 대국 제거 오류", err);
+    return false;
+  } finally {
+    isSaving.value = false;
+    setTimeout(() => {
+      syncProgress.value = 0;
+    }, 900);
+  }
+};
+
+// 삭제 직전 백업 스냅샷(로컬 또는 구글 시트 '삭제 백업 로그 (시스템)')을 1클릭으로 시트에 원상 복구(Undo)
+const handleRestoreSheetDeleteSnapshot = async (snapshot: SheetDeleteSnapshot): Promise<boolean> => {
+  if (!snapshot || !snapshot.gameId) return false;
+  if (!googleInfo.isLoggedIn || !googleInfo.spreadsheetId) {
+    alert("구글 로그인 및 스프레드시트 연동이 필요합니다.");
+    return false;
+  }
+
+  try {
+    await ensureValidToken();
+  } catch (authErr) {
+    const confirmLogin = await showConfirm("구글 로그인 세션이 만료되었습니다.\n다시 로그인하시겠습니까?");
+    if (confirmLogin) {
+      isManualLogin.value = false;
+      googleLogin();
+    }
+    return false;
+  }
+
+  isSaving.value = true;
+  syncProgress.value = 5;
+  syncLoaderTitle.value = "삭제된 대국 기록을 구글 시트로 원상 복구 중...";
+
+  try {
+    const res = await restoreDeletedGameSnapshotToSheets(googleInfo.spreadsheetId, snapshot, {
+      recalculateRatings: true,
+      syncKml: true,
+      updateStatsHeader: true,
+      onProgress: (pct, msg) => {
+        syncProgress.value = pct;
+        syncLoaderTitle.value = msg;
+      },
+    });
+
+    if (res.ratingsRecalculated && res.updatedRatings && Object.keys(res.updatedRatings).length > 0) {
+      ratingsMap.value = res.updatedRatings;
+      localStorage.setItem("mahjong_ratings", JSON.stringify(res.updatedRatings));
+      players.forEach((p) => {
+        const pNorm = normalizeRatingPlayerName(p.name);
+        const matched =
+          res.updatedRatings![p.name] ||
+          Object.values(res.updatedRatings!).find((r) => normalizeRatingPlayerName(r.name) === pNorm);
+        if (matched) {
+          p.rating = matched.ordinal;
+        }
+      });
+    }
+    try {
+      const stats = await fetchMemberStats(googleInfo.spreadsheetId, true);
+      if (stats.length > 0) googleMemberStats.value = stats;
+    } catch (_) {}
+
+    syncProgress.value = 100;
+    backupRefreshNonce.value++;
+
+    const restoredTotal = res.globalRestoredRows + res.sessionDataRestoredRows + res.rawRestoredRows;
+    if (restoredTotal === 0) {
+      triggerToast("해당 대국은 이미 모든 시트에 존재하고 있어 중복 복구 없이 완료되었습니다.", "info");
+    } else {
+      const parts = [
+        `전체기록 ${res.globalRestoredRows}행`,
+        `회차데이터 ${res.sessionDataRestoredRows}행`,
+        `raw ${res.rawRestoredRows}건`,
+      ];
+      if (res.ratingsRecalculated) parts.push("레이팅 재계산");
+      if (res.kmlSynced) parts.push("KML 재동기화");
+      else if (res.kmlAlreadySynced) parts.push("KML 기등록 유지");
+      triggerToast(`시트 원상 복구(Undo) 완료! (${parts.join(" · ")})`);
+    }
+    return true;
+  } catch (err) {
+    console.error("시트 원상 복구 실패:", err);
+    showErrorModal("시트 원상 복구(Undo) 오류", err);
+    return false;
+  } finally {
+    isSaving.value = false;
+    setTimeout(() => {
+      syncProgress.value = 0;
+    }, 900);
+  }
+};
+
+// 총 우마에서 '시트 삭제됨(동기화 제외)' 대국의 재동기화 포함 여부 토글
+const handleToggleExcludeFromSync = (index: number) => {
+  if (index < 0 || index >= todayGamesHistory.length) return;
+  const target = todayGamesHistory[index];
+  if (!target) return;
+  target.excludeFromSync = !target.excludeFromSync;
+  localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
+  if (target.excludeFromSync) {
+    triggerToast(`${index + 1}회전 대국이 자동 동기화에서 제외되었습니다.`);
+  } else {
+    triggerToast(`${index + 1}회전 대국이 다음 동기화 대상에 다시 포함되었습니다.`);
+  }
+};
+
+// 회차 대국 기록 무효 처리 (구글 연동 중이면 3-옵션 선택 팝업, 로컬 모드면 로컬 총 우마만 제거)
+const invalidateGame = async (index: number) => {
+  if (index < 0 || index >= todayGamesHistory.length) return;
+  const target = todayGamesHistory[index];
+  if (!target) return;
+
+  if (googleInfo.isLoggedIn && googleInfo.spreadsheetId && googleInfo.syncMode === 'google') {
+    invalidateDialog.index = index;
+    invalidateDialog.game = target;
+    invalidateDialog.isOpen = true;
+    return;
+  }
+
+  const confirmInvalidate = await showConfirm(
+    `${index + 1}회전 대국 기록을 총 우마에서 무효(제거) 처리하시겠습니까?\n※ 로컬 백업 보관소에는 그대로 보존됩니다.`
+  );
+  if (!confirmInvalidate) return;
+
+  removeGameFromLocalHistoryOnly(index);
+};
+
+const closeInvalidateDialog = () => {
+  invalidateDialog.isOpen = false;
+  invalidateDialog.index = -1;
+  invalidateDialog.game = null;
+};
+
+const executeInvalidateOption = async (mode: 'both' | 'sheet_only' | 'local_only') => {
+  const idx = invalidateDialog.index;
+  const target = invalidateDialog.game;
+  closeInvalidateDialog();
+  if (idx < 0 || !target) return;
+
+  if (mode === 'local_only') {
+    removeGameFromLocalHistoryOnly(idx);
+    return;
+  }
+
+  const gameId = getGameIdFromTimestamp(target.timestamp);
+  if (!gameId) {
+    alert("대국 ID를 확인할 수 없어 시트 제거를 진행할 수 없습니다.");
+    return;
+  }
+
+  const sessName = currentSessionSheetName.value || "";
+  const confirmMsg =
+    mode === 'both'
+      ? `[시트 + 로컬 총 우마 모두 제거]\n\n대상: ${idx + 1}회전 (ID: ${gameId})\n회차: ${sessName || '자동 탐색'}\n\n- 전체 국별기록 (데이터), 회차 (데이터), 회차 (raw)에서 제거\n- 통계 국수 헤더 · 레이팅/이력 · KML · 캐시 일괄 정리\n- 현재 기기 총 우마에서도 제거 (로컬 백업 보관소에는 안전 보존)\n\n진행하시겠습니까?`
+      : `[구글 시트에서만 제거 (로컬 총 우마 유지)]\n\n대상: ${idx + 1}회전 (ID: ${gameId})\n회차: ${sessName || '자동 탐색'}\n\n- 시트 3곳 + 통계/레이팅/KML 일괄 제거\n- 로컬 총 우마에 그대로 유지하되 '시트 삭제됨(동기화 제외)' 표시\n- 로컬 백업 보관소에도 안전 보존\n\n진행하시겠습니까?`;
+
+  const ok = await showConfirm(confirmMsg);
+  if (!ok) return;
+
+  await handleDeleteGameFromSheets({
+    gameId,
+    sessionTitle: sessName,
+    removeFromLocalHistory: mode === 'both',
+    keepInLocalAsExcluded: mode === 'sheet_only',
+    gameSnapshot: target,
+    localIndex: idx,
+  });
 };
 
 // 오류 대국 결과 직접 입력 (수동 기록)
@@ -5076,21 +5596,7 @@ const addManualGame = (results: any[]) => {
   todayGamesHistory.push(manualGame);
   localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
   saveToPermanentBackup(manualGame);
-
-  // localPoints 누적 점수 전체 재계산
-  Object.keys(localPoints).forEach(key => {
-    localPoints[key] = 0;
-  });
-
-  todayGamesHistory.forEach((game) => {
-    if (game.results) {
-      game.results.forEach((r: any) => {
-        const prev = localPoints[r.name] || 0;
-        localPoints[r.name] = parseFloat((prev + r.uma).toFixed(1));
-      });
-    }
-  });
-  localStorage.setItem("today_members_points", JSON.stringify(localPoints));
+  recalculateLocalPointsFromHistory();
 
   triggerToast("수동 대국 결과 기록 완료!");
 };
@@ -5107,37 +5613,14 @@ const moveGameInHistory = (index: number, direction: 'up' | 'down') => {
     todayGamesHistory[index + 1] = temp;
   }
   localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
-
-  // localPoints 누적 점수 전체 재계산
-  Object.keys(localPoints).forEach(key => {
-    localPoints[key] = 0;
-  });
-  todayGamesHistory.forEach((game) => {
-    if (game.results) {
-      game.results.forEach((r: any) => {
-        const prev = localPoints[r.name] || 0;
-        localPoints[r.name] = parseFloat((prev + r.uma).toFixed(1));
-      });
-    }
-  });
-  localStorage.setItem("today_members_points", JSON.stringify(localPoints));
+  recalculateLocalPointsFromHistory();
 };
 
 // 로컬 영구 백업 보관소(최대 50판)에 대국 저장
 const saveToPermanentBackup = (game: any) => {
   try {
-    const raw = localStorage.getItem("permanent_games_history") || "[]";
-    const list = JSON.parse(raw);
-    
-    // 깊은 복사 후 보관소에 푸시
-    list.push(JSON.parse(JSON.stringify(game)));
-    
-    // 50개 제한 유지
-    while (list.length > 50) {
-      list.shift();
-    }
-    
-    localStorage.setItem("permanent_games_history", JSON.stringify(list));
+    ensureGameInPermanentBackup(game, undefined, 50);
+    backupRefreshNonce.value++;
   } catch (e) {
     console.warn("영구 백업 저장 실패:", e);
   }
@@ -5145,31 +5628,96 @@ const saveToPermanentBackup = (game: any) => {
 
 // 로컬 백업 보관소에서 선택한 게임을 현재 세션(오늘 회차)의 맨 뒤에 추가
 const addBackupGameToCurrent = (game: any) => {
-  // 깊은 복사
+  // 깊은 복사 및 복구 메타 정리
   const clonedGame = JSON.parse(JSON.stringify(game));
-  // 중복 대국 추가 시 ID 꼬임 방지를 위해 새 타임스탬프 부여
-  clonedGame.timestamp = new Date().toISOString();
-  
+  delete clonedGame.isSheetDeletedBackup;
+  delete clonedGame.deletedFromSheetAt;
+  delete clonedGame.deletedFromSheetSession;
+  delete clonedGame.excludeFromSync;
+  delete clonedGame.sheetDeletedAt;
+  delete clonedGame.playersSnapshot;
+  delete clonedGame.panelInfoSnapshot;
+  delete clonedGame.riichiOrderSnapshot;
+  delete clonedGame.backupReason;
+
+  // 원래 대국 시각을 최대한 유지하되, 현재 회차 내 ID 충돌이 있을 때만 +1ms 보정
+  clonedGame.timestamp = resolveNonCollidingTimestamp(game.timestamp, todayGamesHistory);
+
   todayGamesHistory.push(clonedGame);
   localStorage.setItem("today_games_history", JSON.stringify(todayGamesHistory));
+  recalculateLocalPointsFromHistory();
 
-  // localPoints 누적 점수 전체 재계산
-  Object.keys(localPoints).forEach(key => {
-    localPoints[key] = 0;
-  });
-
-  todayGamesHistory.forEach((g) => {
-    if (g.results) {
-      g.results.forEach((r: any) => {
-        const prev = localPoints[r.name] || 0;
-        localPoints[r.name] = parseFloat((prev + r.uma).toFixed(1));
-      });
-    }
-  });
-  localStorage.setItem("today_members_points", JSON.stringify(localPoints));
+  if (game?.autoBackupId) {
+    markAutoBackupAsRecorded(game.autoBackupId, clonedGame.timestamp);
+    ensureGameInPermanentBackup(clonedGame, undefined, 50);
+    backupRefreshNonce.value++;
+  }
 
   triggerToast("백업 대국이 현재 회차에 추가되었습니다!");
   showModal('total_uma'); // 다시 총 우마 창으로 이동
+};
+
+// 자동 백업 스냅샷을 현재 진행중 점수판 보드로 그대로 복원
+const restoreAutoBackupToBoard = async (backup: AutoGameBackupEntry) => {
+  if (!backup || !backup.playersSnapshot || !backup.records || !backup.panelInfoSnapshot) {
+    alert("이 백업에는 진행중 보드 상태 스냅샷이 없어 복구할 수 없습니다.");
+    return;
+  }
+
+  const ok = await showConfirm(
+    `선택한 자동 백업(${backup.lastRoundLabel || `${backup.roundsCount}국 진행`})을 현재 점수판으로 복구하시겠습니까?\n\n※ 현재 화면에 진행 중이던 미저장 대국이 있다면 복구 직전 자동으로 백업 보관소에 저장됩니다.`
+  );
+  if (!ok) return;
+
+  // 현재 진행 중이던 미저장 대국이 덮어씌워지기 전 자동 보호 백업
+  if (!isEventMode.value && records.time.length > 1) {
+    captureCurrentGameAutoBackup('before_reset');
+  }
+
+  // 플레이어 상태 복원
+  const snapPlayers = JSON.parse(JSON.stringify(backup.playersSnapshot));
+  for (let i = 0; i < Math.min(players.length, snapPlayers.length); i++) {
+    Object.assign(players[i], snapPlayers[i]);
+  }
+
+  // 국별 기록 복원
+  const snapRecords = JSON.parse(JSON.stringify(backup.records));
+  records.time.splice(0, records.time.length, ...(snapRecords.time || ["ㅤ"]));
+  for (let i = 0; i < 4; i++) {
+    records.score[i].splice(0, records.score[i].length, ...(snapRecords.score?.[i] || [option.startingScore]));
+  }
+  records.riichi.splice(0, records.riichi.length, ...(snapRecords.riichi || [[false, false, false, false]]));
+  records.win.splice(0, records.win.length, ...(snapRecords.win || [[false, false, false, false]]));
+  records.lose.splice(0, records.lose.length, ...(snapRecords.lose || [[false, false, false, false]]));
+  if (!records.tenpai) records.tenpai = [[false, false, false, false]];
+  records.tenpai.splice(0, records.tenpai.length, ...(snapRecords.tenpai || [[false, false, false, false]]));
+  if (!records.cheat) records.cheat = [[false, false, false, false]];
+  records.cheat.splice(0, records.cheat.length, ...(snapRecords.cheat || [[false, false, false, false]]));
+  if (!records.beolbu) records.beolbu = [[0, 0, 0, 0]];
+  records.beolbu.splice(0, records.beolbu.length, ...(snapRecords.beolbu || [[0, 0, 0, 0]]));
+  if (!records.status) records.status = ["initial"];
+  records.status.splice(0, records.status.length, ...(snapRecords.status || ["initial"]));
+  if (!records.riichiOrder) records.riichiOrder = [[]];
+  records.riichiOrder.splice(0, records.riichiOrder.length, ...(snapRecords.riichiOrder || [[]]));
+  if (!records.dealer) records.dealer = [0];
+  records.dealer.splice(0, records.dealer.length, ...(snapRecords.dealer || [0]));
+
+  // 패널 정보 및 리치 순서 복원
+  Object.assign(panelInfo, JSON.parse(JSON.stringify(backup.panelInfoSnapshot)));
+  riichiOrder.value = Array.isArray(backup.riichiOrderSnapshot) ? [...backup.riichiOrderSnapshot] : [];
+
+  // 동일 슬롯 이어쓰기 연결 및 미저장 상태로 복원 (이어서 치거나 결과 기록 가능)
+  currentGameAutoBackupId.value = backup.autoBackupId;
+  localStorage.setItem(CURRENT_GAME_BACKUP_ID_KEY, backup.autoBackupId);
+  isGameSaved.value = false;
+  isGameSynced.value = false;
+  lastGameRatingDeltas.value = null;
+  localStorage.removeItem("is_game_saved");
+  localStorage.removeItem("last_game_rating_deltas");
+  lastAutoBackupHash = buildBoardStateHash();
+
+  hideModal();
+  triggerToast("진행중 대국 상태가 점수판으로 복구되었습니다!");
 };
 </script>
 
@@ -5303,6 +5851,8 @@ const addBackupGameToCurrent = (game: any) => {
       :chart-records="chartRecords"
       :showConfirm="showConfirm"
       :currentSessionSheetName="currentSessionSheetName"
+      :googleSessions="validGoogleSessions"
+      :backupRefreshNonce="backupRefreshNonce"
       :isSessionClosed="isSessionClosed"
       :eventMatchLabel="isEventMode ? eventMatchLabel : ''"
       :eventLocale="eventLocale"
@@ -5341,12 +5891,16 @@ const addBackupGameToCurrent = (game: any) => {
       @sync-local-to-google="syncLocalDataToGoogle"
       @start-new-day="startNewDay"
       @invalidate-game="invalidateGame"
+      @toggle-exclude-sync="handleToggleExcludeFromSync"
       @load-existing-session="loadExistingSession"
       @open-choose-session-popup="openChooseSessionPopup"
       @click-game="handleHistoryGameClick"
       @add-manual-game="addManualGame"
       @move-game="moveGameInHistory"
       @add-backup-game-to-current="addBackupGameToCurrent"
+      @restore-auto-backup-to-board="restoreAutoBackupToBoard"
+      @delete-game-from-sheets="handleDeleteGameFromSheets"
+      @restore-sheet-delete-snapshot="handleRestoreSheetDeleteSnapshot"
       @restore-session-backup="handleRestoreSessionBackup"
       @manual-backup-session="handleManualBackupSession"
       @sync-all-ratings="handleSyncAllRatings"
@@ -5466,6 +6020,59 @@ const addBackupGameToCurrent = (game: any) => {
             style="width: 100%; margin: 0; padding: 10px; font-size: 14px; background: transparent; color: var(--color-subtext, #888); border: 1px solid var(--color-border, #ddd); border-radius: 4px; cursor: pointer;"
           >
             회차 미연동으로 시작
+          </button>
+        </div>
+      </div>
+    </div>
+  </Transition>
+
+  <!-- 총 우마 대국 제거 범위 선택 3-옵션 팝업 (구글 연동 중) -->
+  <Transition name="modal-fade">
+    <div v-if="invalidateDialog.isOpen" class="custom-prompt-overlay" v-backdrop-dismiss="closeInvalidateDialog">
+      <div class="custom-prompt-card" style="max-width: 380px; width: 92%;">
+        <div class="custom-prompt-header">
+          <h3>{{ invalidateDialog.index + 1 }}회전 대국 제거 범위 선택</h3>
+        </div>
+        <div class="custom-prompt-body" style="display: flex; flex-direction: column; gap: 8px; padding: 8px 0; text-align: left;">
+          <p style="margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--text-dimmed, #666);">
+            어느 옵션을 선택하더라도 <strong>로컬 백업 보관소</strong>에는 해당 대국이 그대로 보존되어 언제든 복구·재동기화할 수 있습니다.
+          </p>
+          <div v-if="invalidateDialog.game?.results" style="font-size: 11.5px; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border-color); background: rgba(125,125,125,0.06); line-height: 1.45;">
+            {{ [...invalidateDialog.game.results].sort((a: any, b: any) => a.rank - b.rank).map((r: any) => `${r.rank}위 ${r.name}(${r.score.toLocaleString()})`).join(' · ') }}
+          </div>
+        </div>
+        <div class="custom-prompt-actions" style="display: flex; flex-direction: column; gap: 8px; width: 100%; margin-top: 8px;">
+          <button
+            type="button"
+            class="btn-prompt-confirm"
+            @click="executeInvalidateOption('both')"
+            style="width: 100%; margin: 0; padding: 10px 12px; font-size: 13px; background-color: var(--color-negative, #dc2626); color: #fff; border: none;"
+          >
+            시트 + 로컬 총 우마 모두 제거 (권장)
+          </button>
+          <button
+            type="button"
+            class="btn-prompt-confirm"
+            @click="executeInvalidateOption('sheet_only')"
+            style="width: 100%; margin: 0; padding: 10px 12px; font-size: 13px; background-color: #d97706; color: #fff; border: none;"
+          >
+            구글 시트에서만 제거 (로컬 총 우마 유지)
+          </button>
+          <button
+            type="button"
+            class="btn-prompt-confirm"
+            @click="executeInvalidateOption('local_only')"
+            style="width: 100%; margin: 0; padding: 10px 12px; font-size: 13px; background-color: var(--color-disabled, #64748b); color: #fff; border: none;"
+          >
+            로컬 총 우마에서만 제거 (시트 유지)
+          </button>
+          <button
+            type="button"
+            class="btn-prompt-cancel"
+            @click="closeInvalidateDialog"
+            style="width: 100%; margin: 0; padding: 8px 12px; font-size: 12.5px;"
+          >
+            취소
           </button>
         </div>
       </div>

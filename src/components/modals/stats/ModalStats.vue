@@ -38,21 +38,22 @@ const router = useRouter()
 // 스탯 계산 스코프 탭 ('session' = 이번 회차, 'all' = 전체 기간)
 const scopeTab = ref<'session' | 'backup' | 'all'>('session')
 
-// 로컬 영구 백업 대국 불러오기
+// 로컬 영구 백업 대국 불러오기 (시트에서 제거되어 보관만 되는 오류 대국은 통계 집계에서 제외)
 const activeHistory = computed(() => {
   if (scopeTab.value === 'backup') {
     try {
       const raw = localStorage.getItem("permanent_games_history") || "[]"
-      return JSON.parse(raw)
+      return JSON.parse(raw).filter((g: any) => !g?.isSheetDeletedBackup)
     } catch (e) {
       return []
     }
   } else if (scopeTab.value === 'all') {
-    const list = [...(props.history || [])]
+    const list = (props.history || []).filter((g: any) => !g?.excludeFromSync)
     try {
       const raw = localStorage.getItem("permanent_games_history") || "[]"
       const perm = JSON.parse(raw)
       perm.forEach((g: any) => {
+        if (g?.isSheetDeletedBackup) return
         if (!list.some(existing => existing.timestamp && existing.timestamp === g.timestamp)) {
           list.push(g)
         }
@@ -60,7 +61,7 @@ const activeHistory = computed(() => {
     } catch (e) {}
     return list
   }
-  return props.history || []
+  return (props.history || []).filter((g: any) => !g?.excludeFromSync)
 })
 
 // 탭 종류
@@ -367,6 +368,7 @@ const rankStats = computed(() => {
         const rawBackup = localStorage.getItem("permanent_games_history") || "[]"
         const backupGames = JSON.parse(rawBackup)
         backupGames.forEach((bg: any) => {
+          if (bg?.isSheetDeletedBackup) return
           if (!allGames.some(g => (g.timestamp && bg.timestamp && g.timestamp === bg.timestamp) || (g.id && bg.id && g.id === bg.id))) {
             allGames.push(bg)
           }
@@ -377,6 +379,7 @@ const rankStats = computed(() => {
         const rawToday = localStorage.getItem("today_games_history") || "[]"
         const todayGames = JSON.parse(rawToday)
         todayGames.forEach((tg: any) => {
+          if (tg?.excludeFromSync) return
           if (!allGames.some(g => (g.timestamp && tg.timestamp && g.timestamp === tg.timestamp) || (g.id && tg.id && g.id === tg.id))) {
             allGames.push(tg)
           }

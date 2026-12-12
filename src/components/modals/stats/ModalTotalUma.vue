@@ -21,12 +21,14 @@ interface Props {
   todayMembers: string[]
   players: Player[]
   history: any[]
+  isGoogleLoggedIn?: boolean
 }
 const props = defineProps<Props>()
 
 /**emits 정의*/
 type Emits = {
   (e: 'invalidate-game', index: number): void
+  (e: 'toggle-exclude-sync', index: number): void
   (e: 'click-game', index: number): void
   (e: 'show-modal', type: string, status?: string): void
   (e: 'move-game', index: number, direction: 'up' | 'down'): void
@@ -304,22 +306,40 @@ const chartOptions = computed<ChartOptions<'line'>>(() => ({
       </thead>
       <tbody>
         <!-- 각 행(Row)은 회차(1회전, 2회전...)를 의미함 -->
-        <tr v-for="(_, gameIdx) in history" :key="gameIdx" @click="emit('click-game', gameIdx)" class="game_row" style="cursor: pointer;">
+        <tr
+          v-for="(gameItem, gameIdx) in history"
+          :key="gameIdx"
+          @click="emit('click-game', gameIdx)"
+          class="game_row"
+          :class="{ excluded_sync_row: Boolean(gameItem?.excludeFromSync) }"
+          style="cursor: pointer;"
+        >
           <td class="sticky_col cell_round_header">
-            <div class="round_title_wrapper" style="display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 0 4px; box-sizing: border-box; width: 100%;">
-              <span class="round_text">{{ gameIdx + 1 }}회전</span>
-              <div style="display: flex; align-items: center; gap: 4px;">
-                <div style="display: flex; flex-direction: column; line-height: 0.8; font-size: 8px;">
-                  <button v-if="gameIdx > 0" class="btn_reorder" @click.stop="emit('move-game', gameIdx, 'up')" title="위로 이동" style="background: none; border: none; cursor: pointer; padding: 0; font-size: 8px; color: var(--text-color); opacity: 0.6;">▲</button>
-                  <button v-if="gameIdx < history.length - 1" class="btn_reorder" @click.stop="emit('move-game', gameIdx, 'down')" title="아래로 이동" style="background: none; border: none; cursor: pointer; padding: 0; font-size: 8px; color: var(--text-color); opacity: 0.6;">▼</button>
+            <div class="round_title_wrapper" style="display: flex; flex-direction: column; align-items: stretch; gap: 3px; padding: 0 4px; box-sizing: border-box; width: 100%;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px; width: 100%;">
+                <span class="round_text">{{ gameIdx + 1 }}회전</span>
+                <div style="display: flex; align-items: center; gap: 4px;">
+                  <div style="display: flex; flex-direction: column; line-height: 0.8; font-size: 8px;">
+                    <button v-if="gameIdx > 0" class="btn_reorder" @click.stop="emit('move-game', gameIdx, 'up')" title="위로 이동" style="background: none; border: none; cursor: pointer; padding: 0; font-size: 8px; color: var(--text-color); opacity: 0.6;">▲</button>
+                    <button v-if="gameIdx < history.length - 1" class="btn_reorder" @click.stop="emit('move-game', gameIdx, 'down')" title="아래로 이동" style="background: none; border: none; cursor: pointer; padding: 0; font-size: 8px; color: var(--text-color); opacity: 0.6;">▼</button>
+                  </div>
+                  <button class="btn_invalidate" @click.stop="emit('invalidate-game', gameIdx)" title="기록 무효화 / 시트 제거">
+                    <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" style="width: 12px; height: 12px; display: block;">
+                      <circle cx="12" cy="12" r="10" fill="#f44336" />
+                      <path d="M15.5 8.5L8.5 15.5M8.5 8.5L15.5 15.5" stroke="var(--text-color)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
                 </div>
-                <button class="btn_invalidate" @click.stop="emit('invalidate-game', gameIdx)" title="기록 무효화">
-                  <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" style="width: 12px; height: 12px; display: block;">
-                    <circle cx="12" cy="12" r="10" fill="#f44336" />
-                    <path d="M15.5 8.5L8.5 15.5M8.5 8.5L15.5 15.5" stroke="var(--text-color)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
-                </button>
               </div>
+              <button
+                v-if="gameItem?.excludeFromSync"
+                type="button"
+                class="btn_excluded_badge"
+                title="시트에서 제거되어 자동 동기화에서 제외된 대국입니다. 클릭하면 재동기화 대상에 다시 포함합니다."
+                @click.stop="emit('toggle-exclude-sync', gameIdx)"
+              >
+                시트삭제 · 재포함
+              </button>
             </div>
           </td>
           <!-- 각 플레이어 컬럼별 결과 셀 -->
@@ -423,6 +443,13 @@ const chartOptions = computed<ChartOptions<'line'>>(() => ({
     </button>
     <button v-if="!isEditOrderMode" class="btn_manual_input btn_purple" @click="emit('show-modal', 'backup_archive')">
       로컬 백업 보관소
+    </button>
+    <button
+      v-if="!isEditOrderMode && isGoogleLoggedIn"
+      class="btn_manual_input btn_sheet_manage"
+      @click="emit('show-modal', 'backup_archive', 'sheet_games')"
+    >
+      시트 대국 관리
     </button>
   </div>
 </div>
@@ -679,7 +706,8 @@ tr:hover .sticky_col {
   margin-top: 15px;
   display: flex;
   justify-content: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .btn_manual_input {
@@ -816,6 +844,30 @@ tr:hover .sticky_col {
 
 .btn_toggle_order {
   background-color: #00bcd4 !important;
+}
+
+.btn_sheet_manage {
+  background-color: #dc2626 !important;
+}
+
+.excluded_sync_row td {
+  opacity: 0.65;
+}
+
+.btn_excluded_badge {
+  font-size: 9px;
+  font-weight: bold;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #d97706;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn_excluded_badge:hover {
+  background: rgba(245, 158, 11, 0.25);
 }
 
 @media (max-height: 500px) {

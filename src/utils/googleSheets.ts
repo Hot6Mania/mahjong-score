@@ -9,6 +9,16 @@ import {
 } from './ratingEngine';
 import { LEGACY_CONSOLIDATED_RAW, clearPublicStatsCache } from '@/services/publicStatsService';
 import { getKSTNowParts, getKSTTodayString, formatKSTTimestamp } from '@/utils/kstTime';
+import {
+  buildDescendingRowDeletionRanges,
+  chunkRowsForSheetBackupCell,
+  compactRawSummaryRows,
+  insertRawSummaryRowsAtOriginalIndex,
+  saveSheetDeleteSnapshot,
+  updateSheetDeleteSnapshot,
+  validateDeletionSafetyLimits,
+  type SheetDeleteSnapshot,
+} from '@/utils/localGameBackup';
 
 let tokenClient: any = null;
 let codeClient: any = null;
@@ -1744,7 +1754,9 @@ export const syncSessionUmaToStatsSheet = async (
     // 1.6. 회차에서 진행된 회전 수(대국수)에 따라 '제x회\ny국' 형식의 raw 텍스트로 1행 헤더 자동 갱신
     const headerTitle = (gameCount !== undefined && gameCount > 0)
       ? `${roundKeyword}\n${gameCount}국`
-      : (headerRow[targetColIdx] || roundKeyword);
+      : (gameCount === 0
+        ? `${roundKeyword}\n0국`
+        : (headerRow[targetColIdx] || roundKeyword));
 
     await window.gapi.client.sheets.spreadsheets.values.update({
       spreadsheetId,
@@ -2091,27 +2103,50 @@ export const syncGamesToKmlViaWorker = async (
   }
 };
 
+export interface KmlDeleteResult {
+  ok: boolean;
+  deleted: boolean;
+  notFound?: boolean;
+  kmlRecordId?: number;
+  error?: string;
+}
+
 /**
  * Cloudflare Worker를 통해 KML에 등록된 특정 대국 기록을 삭제 처리합니다.
+ * 실제로 삭제된 경우(deleted: true), 미등록 대국(notFound: true), 실패(ok: false)를 명확히 구분해 반환합니다.
  */
-export const deleteGameFromKmlViaWorker = async (gameId: string): Promise<boolean> => {
-  if (!gameId) return false;
+export const deleteGameFromKmlViaWorker = async (gameId: string): Promise<KmlDeleteResult> => {
+  if (!gameId) return { ok: false, deleted: false, error: 'Missing gameId' };
   try {
     const envWorkerUrl = (import.meta as any).env?.VITE_GOOGLE_AUTH_WORKER_URL;
     const savedWorkerUrl = typeof localStorage !== 'undefined' ? localStorage.getItem('google_auth_worker_url') : '';
     const workerUrl = (envWorkerUrl || savedWorkerUrl || 'https://mahjong-score.cnabe.workers.dev').trim().replace(/\/+$/, '');
-    if (!workerUrl) return false;
+    if (!workerUrl) return { ok: false, deleted: false, error: 'Missing Worker URL' };
 
     const res = await fetch(`${workerUrl}/api/kml/delete-game`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ gameId: gameId.trim() }),
     });
-    const data = await res.json();
-    return Boolean(res.ok && data?.success);
-  } catch (err) {
-    console.warn('KML 대국 삭제 연동 실패 (무시 가능):', err);
-    return false;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.success === false || data?.error) {
+      return {
+        ok: false,
+        deleted: false,
+        kmlRecordId: data?.kmlRecordId,
+        error: data?.error || data?.details || `HTTP ${res.status}`,
+      };
+    }
+    const wasDeleted = Boolean(data?.deleted);
+    return {
+      ok: true,
+      deleted: wasDeleted,
+      notFound: !wasDeleted,
+      kmlRecordId: data?.kmlRecordId,
+    };
+  } catch (err: any) {
+    console.warn('KML 대국 삭제 연동 실패:', err);
+    return { ok: false, deleted: false, error: err?.message || 'Network error' };
   }
 };
 
@@ -2210,112 +2245,1381 @@ export const upsertSessionUmaHistory = async (_spreadsheetId: string, _sessionLa
   return;
 };
 
-/**
- * 스프레드시트에서 특정 대국 ID를 가진 행들을 모두 삭제합니다.
- */
-export const deleteGameFromSheets = async (spreadsheetId: string, gameId: string, timestamp: string): Promise<void> => {
-  if (!spreadsheetId || !gameId) return;
+export interface SheetSessionGameSummary {
+  gameId: string;
+  timestamp: string;
+  displayTime: string;
+  sessionTitle: string;
+  results: { name: string; rank: number; score: number; uma: number }[];
+  playerNames: string[];
+  inRaw: boolean;
+  inSessionData: boolean;
+  inGlobalData: boolean;
+  roundRowCount: number;
+  globalRowCount: number;
+  isManual: boolean;
+  reconstructedGame: {
+    timestamp: string;
+    results: { name: string; rank: number; score: number; uma: number }[];
+    records: any | null;
+    playerNames: string[];
+    isManual?: boolean;
+  };
+}
 
-  let existingSheets: string[] = [];
-  let res: any = null;
-  try {
-    res = await getSpreadsheetMetadataCached(spreadsheetId);
-    existingSheets = res.result.sheets.map((s: any) => s.properties.title);
-  } catch (e) {
-    console.error("삭제 전 시트 목록 조회 실패:", e);
-    return;
+export const DELETE_BACKUP_LOG_SHEET_TITLE = '삭제 백업 로그 (시스템)';
+
+export interface DeleteGameFromSheetsOptions {
+  sessionTitle?: string;
+  recalculateRatings?: boolean;
+  deleteFromKml?: boolean;
+  updateStatsHeader?: boolean;
+  skipSheetBackupLog?: boolean;
+  onProgress?: (pct: number, message: string) => void;
+}
+
+export interface DeleteGameFromSheetsResult {
+  gameId: string;
+  sessionTitle: string;
+  snapshotId?: string;
+  sheetBackupLogged: boolean;
+  globalDeletedRows: number;
+  sessionDataDeletedRows: number;
+  rawDeletedRows: number;
+  remainingRawGamesCount: number | null;
+  statsUpdated: boolean;
+  ratingsRecalculated: boolean;
+  updatedRatings?: Record<string, PlayerRating>;
+  kmlDeleted: boolean;
+  kmlNotFound?: boolean;
+  kmlError?: string;
+}
+
+export interface RestoreDeletedGameResult {
+  snapshotId: string;
+  gameId: string;
+  sessionTitle: string;
+  globalRestoredRows: number;
+  sessionDataRestoredRows: number;
+  rawRestoredRows: number;
+  statsUpdated: boolean;
+  ratingsRecalculated: boolean;
+  updatedRatings?: Record<string, PlayerRating>;
+  kmlSynced: boolean;
+  kmlAlreadySynced?: boolean;
+}
+
+const parseSheetGameTimestampIso = (gameId: string, rawTimeStr?: string): string => {
+  const numId = Number(gameId);
+  if (!Number.isNaN(numId) && numId > 1_000_000_000_000) {
+    const d = new Date(numId);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  if (rawTimeStr) {
+    const cleanTimeStr = String(rawTimeStr)
+      .replace("오전", "AM")
+      .replace("오후", "PM")
+      .replace(/\./g, "/");
+    const d = new Date(cleanTimeStr);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  return new Date().toISOString();
+};
+
+/**
+ * 지정된 회차에 대해 구글 스프레드시트 3곳((raw), (데이터), 전체 국별기록 (데이터))의
+ * 실제 대국 목록을 조회하고 gameId 기준으로 병합하여 반환합니다.
+ */
+export const fetchSessionGamesFromSheets = async (
+  spreadsheetId: string,
+  sessionTitle: string,
+  startingScore = 25000
+): Promise<SheetSessionGameSummary[]> => {
+  if (!spreadsheetId || !sessionTitle) return [];
+
+  const cleanTitle = sessionTitle.replace(/\s*\((?:raw|데이터|멤버|상세기록)\)/g, '').trim();
+  const rawTitle = `${cleanTitle} (raw)`;
+  const detailTitle = `${cleanTitle} (데이터)`;
+  const globalTitle = '전체 국별기록 (데이터)';
+
+  const resMetadata = await getSpreadsheetMetadataCached(spreadsheetId, { forceRefresh: true });
+  const existingSheets: string[] = (resMetadata.result.sheets || []).map((s: any) => s.properties.title);
+
+  const hasRaw = existingSheets.includes(rawTitle);
+  const hasDetail = existingSheets.includes(detailTitle);
+  const hasGlobal = existingSheets.includes(globalTitle);
+
+  const ranges: string[] = [];
+  const rangeKeys: ('raw' | 'detail' | 'global')[] = [];
+  if (hasRaw) {
+    ranges.push(`'${rawTitle}'!F2:W`);
+    rangeKeys.push('raw');
+  }
+  if (hasDetail) {
+    ranges.push(`'${detailTitle}'!A2:V`);
+    rangeKeys.push('detail');
+  }
+  if (hasGlobal) {
+    ranges.push(`'${globalTitle}'!A2:P`);
+    rangeKeys.push('global');
   }
 
-  const p = getKSTNowParts(timestamp);
-  const yymmdd = `${p.yearStr.slice(-2)}${p.monthStr}${p.dayStr}`;
+  let rawRows: any[][] = [];
+  let detailRows: any[][] = [];
+  let globalRows: any[][] = [];
 
-  const targets = [
-    { title: '전체 국별기록 (데이터)', col: 'B' }
-  ];
+  if (ranges.length > 0) {
+    try {
+      const vals = await batchGetSheetValues(spreadsheetId, ranges);
+      rangeKeys.forEach((key, idx) => {
+        if (key === 'raw') rawRows = vals[idx] || [];
+        else if (key === 'detail') detailRows = vals[idx] || [];
+        else if (key === 'global') globalRows = vals[idx] || [];
+      });
+    } catch {
+      // 구버전 20열(A2:T) 등 호환 폴백
+      if (hasRaw) {
+        try {
+          rawRows = (await getSheetValuesWithRetry(spreadsheetId, `'${rawTitle}'!F2:W`)).result.values || [];
+        } catch {}
+      }
+      if (hasDetail) {
+        try {
+          detailRows = (await getSheetValuesWithRetry(spreadsheetId, `'${detailTitle}'!A2:V`)).result.values || [];
+        } catch {
+          try {
+            detailRows = (await getSheetValuesWithRetry(spreadsheetId, `'${detailTitle}'!A2:T`)).result.values || [];
+          } catch {}
+        }
+      }
+      if (hasGlobal) {
+        try {
+          globalRows = (await getSheetValuesWithRetry(spreadsheetId, `'${globalTitle}'!A2:P`)).result.values || [];
+        } catch {}
+      }
+    }
+  }
 
-  existingSheets.forEach(sheetTitle => {
-    if (sheetTitle.includes(yymmdd)) {
-      if (sheetTitle.includes('(raw)')) {
-        targets.push({ title: sheetTitle, col: 'E' });
-      } else if (sheetTitle.includes('(데이터)')) {
-        targets.push({ title: sheetTitle, col: 'B' });
+  type AccGame = {
+    gameId: string;
+    timestamp: string;
+    displayTime: string;
+    rawOrder: number;
+    inRaw: boolean;
+    inSessionData: boolean;
+    inGlobalData: boolean;
+    roundRowCount: number;
+    globalRowCount: number;
+    rawResults?: Record<string, { name: string; rank: number; score: number; uma: number }>;
+    rawPlayerNames?: string[];
+    detailResults: Record<string, { name: string; rank: number; score: number; uma: number }>;
+    detailPlayerNames: string[];
+    rounds: Record<number, {
+      roundName: string;
+      roundStatus: string;
+      players: Record<string, {
+        deltaScore: number;
+        finalScore: number;
+        isRiichi: boolean;
+        isWin: boolean;
+        isLose: boolean;
+        isTenpai: boolean;
+        isDealer: boolean;
+        pureWinScore: number;
+        isCheat: boolean;
+        beolbuCount: number;
+      }>;
+    }>;
+  };
+
+  const gamesMap = new Map<string, AccGame>();
+  const getOrCreate = (gameId: string, rawTimeStr?: string): AccGame => {
+    let acc = gamesMap.get(gameId);
+    if (!acc) {
+      acc = {
+        gameId,
+        timestamp: parseSheetGameTimestampIso(gameId, rawTimeStr),
+        displayTime: rawTimeStr ? String(rawTimeStr).trim() : '',
+        rawOrder: Number.MAX_SAFE_INTEGER,
+        inRaw: false,
+        inSessionData: false,
+        inGlobalData: false,
+        roundRowCount: 0,
+        globalRowCount: 0,
+        detailResults: {},
+        detailPlayerNames: [],
+        rounds: {},
+      };
+      gamesMap.set(gameId, acc);
+    }
+    return acc;
+  };
+
+  // 1. (raw) 시트 파싱
+  rawRows.forEach((row, idx) => {
+    const gameId = String(row?.[0] ?? '').trim();
+    if (!gameId || gameId === '대국 ID') return;
+    const rawTime = String(row?.[1] ?? '').trim();
+    const acc = getOrCreate(gameId, rawTime);
+    acc.inRaw = true;
+    acc.rawOrder = Math.min(acc.rawOrder, idx);
+    if (rawTime && !acc.displayTime) acc.displayTime = rawTime;
+
+    const results: Record<string, { name: string; rank: number; score: number; uma: number }> = {};
+    const names: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const offset = 2 + i * 4;
+      const pName = String(row?.[offset] ?? '').trim();
+      if (!pName) continue;
+      const pRank = parseInt(String(row?.[offset + 1] ?? ''), 10) || (i + 1);
+      const pScore = parseInt(String(row?.[offset + 2] ?? '').replace(/,/g, ''), 10) || 0;
+      const pUma = parseFloat(String(row?.[offset + 3] ?? '').replace(/,/g, '')) || 0;
+      results[pName] = { name: pName, rank: pRank, score: pScore, uma: pUma };
+      names.push(pName);
+    }
+    if (names.length > 0) {
+      acc.rawResults = results;
+      acc.rawPlayerNames = names;
+    }
+  });
+
+  // 2. 회차 (데이터) 시트 파싱
+  detailRows.forEach((row) => {
+    const gameId = String(row?.[1] ?? '').trim();
+    const playerName = String(row?.[5] ?? '').trim();
+    if (!gameId || !playerName) return;
+    const rawTime = String(row?.[0] ?? '').trim();
+    const acc = getOrCreate(gameId, rawTime);
+    acc.inSessionData = true;
+    acc.roundRowCount++;
+    if (rawTime && !acc.displayTime) acc.displayTime = rawTime;
+
+    if (!acc.detailPlayerNames.includes(playerName)) {
+      acc.detailPlayerNames.push(playerName);
+    }
+    const r = parseInt(String(row?.[3] ?? ''), 10) || 0;
+    const roundName = String(row?.[2] ?? '').trim() || `${r}국`;
+    const roundStatus = String(row?.[4] ?? '').trim();
+    const isDealer = row?.[6] === 'TRUE';
+    const deltaScore = parseInt(String(row?.[7] ?? '').replace(/,/g, ''), 10) || 0;
+    const score = parseInt(String(row?.[8] ?? '').replace(/,/g, ''), 10) || 0;
+    const isRiichi = row?.[9] === 'TRUE';
+    const isWin = row?.[10] === 'TRUE';
+    const isLose = row?.[11] === 'TRUE';
+    const isTenpai = row?.[12] === 'TRUE';
+    const rank = parseInt(String(row?.[13] ?? ''), 10) || 1;
+    const uma = parseFloat(String(row?.[14] ?? '').replace(/,/g, '')) || 0;
+    const pureWinScore = parseInt(String(row?.[19] ?? '').replace(/,/g, ''), 10) || 0;
+    const isCheat = (row?.[20] !== undefined && row?.[20] !== '')
+      ? row?.[20] === 'TRUE'
+      : (roundStatus === 'cheat' && deltaScore < 0);
+    const beolbuCount = parseInt(String(row?.[21] ?? ''), 10) || 0;
+
+    acc.detailResults[playerName] = { name: playerName, rank, score, uma };
+    if (r > 0) {
+      if (!acc.rounds[r]) {
+        acc.rounds[r] = { roundName, roundStatus, players: {} };
+      }
+      acc.rounds[r].players[playerName] = {
+        deltaScore,
+        finalScore: score,
+        isRiichi,
+        isWin,
+        isLose,
+        isTenpai,
+        isDealer,
+        pureWinScore,
+        isCheat,
+        beolbuCount,
+      };
+    }
+  });
+
+  // 3. '전체 국별기록 (데이터)' 시트에서 해당 회차 또는 이미 발견된 gameId 확인
+  globalRows.forEach((row) => {
+    const gameId = String(row?.[1] ?? '').trim();
+    if (!gameId) return;
+    const rowSession = String(row?.[15] ?? '').replace(/\s*\((?:raw|데이터|멤버|상세기록)\)/g, '').trim();
+    if (rowSession !== cleanTitle && !gamesMap.has(gameId)) return;
+
+    const rawTime = String(row?.[0] ?? '').trim();
+    const acc = getOrCreate(gameId, rawTime);
+    acc.inGlobalData = true;
+    acc.globalRowCount++;
+    if (rawTime && !acc.displayTime) acc.displayTime = rawTime;
+
+    // 회차 (데이터)에 없던 고아 행인 경우 최소 결과 복원
+    if (!acc.inSessionData && !acc.inRaw) {
+      const playerName = String(row?.[5] ?? '').trim();
+      if (playerName) {
+        if (!acc.detailPlayerNames.includes(playerName)) {
+          acc.detailPlayerNames.push(playerName);
+        }
+        const score = parseInt(String(row?.[8] ?? '').replace(/,/g, ''), 10) || 0;
+        const rank = parseInt(String(row?.[13] ?? ''), 10) || 1;
+        const uma = parseFloat(String(row?.[14] ?? '').replace(/,/g, '')) || 0;
+        acc.detailResults[playerName] = { name: playerName, rank, score, uma };
       }
     }
   });
 
-  const validTargets = targets.filter(t => existingSheets.includes(t.title));
-  const requests: any[] = [];
+  const list: SheetSessionGameSummary[] = Array.from(gamesMap.values()).map((acc) => {
+    const playerNames = (acc.rawPlayerNames && acc.rawPlayerNames.length === 4)
+      ? [...acc.rawPlayerNames]
+      : [...acc.detailPlayerNames];
+    const resultsSource = acc.rawResults || acc.detailResults;
+    const results = playerNames.map(
+      (name) => resultsSource[name] || { name, rank: 4, score: startingScore, uma: 0 }
+    );
 
-  if (validTargets.length > 0) {
-    let targetValuesList: any[][][] = [];
-    try {
-      const ranges = validTargets.map(t => `'${t.title}'!${t.col}:${t.col}`);
-      targetValuesList = await batchGetSheetValues(spreadsheetId, ranges);
-    } catch (batchErr) {
-      console.warn("deleteGameFromSheets batchGet 실패, 개별 조회 폴백:", batchErr);
-      targetValuesList = [];
-      for (const target of validTargets) {
-        try {
-          const response = await getSheetValuesWithRetry(spreadsheetId, `'${target.title}'!${target.col}:${target.col}`);
-          targetValuesList.push(response.result.values || []);
-        } catch (err) {
-          console.warn(`${target.title}에서 대국 ID(${gameId}) 삭제 준비 중 에러:`, err);
-          targetValuesList.push([]);
+    const roundIds = Object.keys(acc.rounds).map(Number).sort((a, b) => a - b);
+    const isManual = acc.inRaw && !acc.inSessionData && roundIds.length === 0;
+
+    let restoredRecords: any | null = null;
+    if (!isManual && roundIds.length > 0 && playerNames.length === 4) {
+      restoredRecords = {
+        time: ['ㅤ'],
+        score: [[startingScore], [startingScore], [startingScore], [startingScore]],
+        riichi: [[false, false, false, false]],
+        win: [[false, false, false, false]],
+        lose: [[false, false, false, false]],
+        tenpai: [[false, false, false, false]],
+        cheat: [[false, false, false, false]],
+        beolbu: [[0, 0, 0, 0]],
+        status: ['initial'],
+        riichiOrder: [[]],
+        dealer: [0],
+        pureWinScore: [0],
+      };
+
+      roundIds.forEach((r) => {
+        const rd = acc.rounds[r];
+        restoredRecords.time.push(rd.roundName);
+        restoredRecords.time.push('ㅤ');
+        restoredRecords.status.push(rd.roundStatus);
+
+        let dealerIdx = 0;
+        const rRiichi = [false, false, false, false];
+        const rWin = [false, false, false, false];
+        const rLose = [false, false, false, false];
+        const rTenpai = [false, false, false, false];
+        const rCheat = [false, false, false, false];
+        const rBeolbu = [0, 0, 0, 0];
+        let rPure = 0;
+
+        for (let pIdx = 0; pIdx < 4; pIdx++) {
+          const pName = playerNames[pIdx];
+          const pData = rd.players[pName];
+          const prev = restoredRecords.score[pIdx][restoredRecords.score[pIdx].length - 1];
+          if (pData) {
+            restoredRecords.score[pIdx].push(pData.deltaScore);
+            restoredRecords.score[pIdx].push(prev + pData.deltaScore);
+            if (pData.isDealer) dealerIdx = pIdx;
+            rRiichi[pIdx] = pData.isRiichi;
+            rWin[pIdx] = pData.isWin;
+            rLose[pIdx] = pData.isLose;
+            rTenpai[pIdx] = pData.isTenpai;
+            rCheat[pIdx] = pData.isCheat;
+            rBeolbu[pIdx] = pData.beolbuCount;
+            if (pData.pureWinScore) rPure = pData.pureWinScore;
+          } else {
+            restoredRecords.score[pIdx].push(0);
+            restoredRecords.score[pIdx].push(prev);
+          }
         }
+        restoredRecords.dealer.push(dealerIdx);
+        restoredRecords.riichi.push(rRiichi);
+        restoredRecords.win.push(rWin);
+        restoredRecords.lose.push(rLose);
+        restoredRecords.tenpai.push(rTenpai);
+        restoredRecords.cheat.push(rCheat);
+        restoredRecords.beolbu.push(rBeolbu);
+        restoredRecords.riichiOrder.push([]);
+        restoredRecords.pureWinScore.push(rPure);
+      });
+
+      if (restoredRecords.time[restoredRecords.time.length - 1] === 'ㅤ') {
+        restoredRecords.time[restoredRecords.time.length - 1] = '결과';
       }
     }
 
-    for (let tIdx = 0; tIdx < validTargets.length; tIdx++) {
-      const target = validTargets[tIdx];
-      const values = targetValuesList[tIdx];
-      if (!values || values.length === 0) continue;
+    return {
+      gameId: acc.gameId,
+      timestamp: acc.timestamp,
+      displayTime: acc.displayTime || new Date(acc.timestamp).toLocaleString('ko-KR'),
+      sessionTitle: cleanTitle,
+      results,
+      playerNames,
+      inRaw: acc.inRaw,
+      inSessionData: acc.inSessionData,
+      inGlobalData: acc.inGlobalData,
+      roundRowCount: acc.roundRowCount,
+      globalRowCount: acc.globalRowCount,
+      isManual,
+      reconstructedGame: {
+        timestamp: acc.timestamp,
+        results,
+        records: restoredRecords,
+        playerNames,
+        ...(isManual ? { isManual: true } : {}),
+      },
+      _rawOrder: acc.rawOrder,
+    };
+  })
+    .sort((a, b) => {
+      if (a._rawOrder !== b._rawOrder) return a._rawOrder - b._rawOrder;
+      return new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
+    })
+    .map(({ _rawOrder, ...rest }) => rest);
 
-      let startIndex = -1;
-      let count = 0;
+  return list;
+};
 
-      for (let i = 0; i < values.length; i++) {
-        if (values[i][0] && values[i][0].toString().trim() === gameId.trim()) {
-          if (startIndex === -1) {
-            startIndex = i;
-          }
-          count++;
-        }
+/**
+ * 삭제 전 원본 백업을 영구 보관하기 위한 숨김 시트('삭제 백업 로그 (시스템)')가 존재하는지 확인하고 없으면 개설합니다.
+ * 기존 회차/데이터/raw 필터 정규식과 완전히 분리되어 통계·레이팅·대시보드에 영향을 주지 않습니다.
+ */
+export const ensureDeleteBackupLogSheetExists = async (spreadsheetId: string): Promise<boolean> => {
+  if (!spreadsheetId) return false;
+  const resMetadata = await getSpreadsheetMetadataCached(spreadsheetId);
+  const existingSheets: string[] = (resMetadata.result.sheets || []).map((s: any) => s.properties.title);
+  if (existingSheets.includes(DELETE_BACKUP_LOG_SHEET_TITLE)) {
+    return true;
+  }
+
+  await window.gapi.client.sheets.spreadsheets.batchUpdate({
+    spreadsheetId,
+    resource: {
+      requests: [
+        {
+          addSheet: {
+            properties: {
+              title: DELETE_BACKUP_LOG_SHEET_TITLE,
+              hidden: true,
+              gridProperties: {
+                rowCount: 1000,
+                columnCount: 10,
+                frozenRowCount: 1,
+              },
+            },
+          },
+        },
+      ],
+    },
+  });
+  invalidateSpreadsheetMetadataCache(spreadsheetId);
+
+  const headers = [
+    '스냅샷 ID',
+    '삭제 일시',
+    '회차명',
+    '대국 ID',
+    '원본 시트 구분',
+    '원본 행 위치',
+    '청크 순서',
+    '원본 데이터 JSON',
+  ];
+  await window.gapi.client.sheets.spreadsheets.values.update({
+    spreadsheetId,
+    range: `'${DELETE_BACKUP_LOG_SHEET_TITLE}'!A1:H1`,
+    valueInputOption: 'RAW',
+    resource: {
+      values: [headers],
+    },
+  });
+  return true;
+};
+
+/**
+ * 삭제 직전 확보한 3개 시트 원본 행 스냅샷을 숨김 시트('삭제 백업 로그 (시스템)')에 안전하게 적재합니다.
+ * 셀당 50,000자 제한을 회피하기 위해 35,000자 단위로 자동 청킹하여 저장합니다.
+ */
+const appendDeleteSnapshotToBackupLogSheet = async (
+  spreadsheetId: string,
+  snapshot: SheetDeleteSnapshot
+): Promise<void> => {
+  await ensureDeleteBackupLogSheetExists(spreadsheetId);
+
+  const logRows: any[][] = [];
+  const metaPayload = JSON.stringify({
+    displayTime: snapshot.displayTime,
+    resultsSummary: snapshot.resultsSummary,
+    rawRowIndex: snapshot.rawRowIndex,
+  });
+  logRows.push([
+    snapshot.snapshotId,
+    snapshot.deletedAt,
+    snapshot.sessionTitle,
+    snapshot.gameId,
+    'META',
+    snapshot.rawRowIndex,
+    0,
+    metaPayload,
+  ]);
+
+  const pushChunked = (kind: 'GLOBAL' | 'SESSION_DATA' | 'RAW', rows: any[][], rowIdxInfo: number) => {
+    const chunks = chunkRowsForSheetBackupCell(rows, 35_000);
+    chunks.forEach((chunkStr, cIdx) => {
+      logRows.push([
+        snapshot.snapshotId,
+        snapshot.deletedAt,
+        snapshot.sessionTitle,
+        snapshot.gameId,
+        kind,
+        rowIdxInfo,
+        cIdx,
+        chunkStr,
+      ]);
+    });
+  };
+
+  pushChunked('GLOBAL', snapshot.globalRows, 0);
+  pushChunked('SESSION_DATA', snapshot.sessionDataRows, 0);
+  pushChunked('RAW', snapshot.rawSummaryRows, snapshot.rawRowIndex);
+
+  await window.gapi.client.sheets.spreadsheets.values.append({
+    spreadsheetId,
+    range: `'${DELETE_BACKUP_LOG_SHEET_TITLE}'!A:H`,
+    valueInputOption: 'RAW',
+    insertDataOption: 'INSERT_ROWS',
+    resource: {
+      values: logRows,
+    },
+  });
+};
+
+/**
+ * 구글 시트의 숨김 탭('삭제 백업 로그 (시스템)')에서 최근 삭제 스냅샷 목록을 조회합니다.
+ * 다른 기기(모바일/PC 전환)나 브라우저 캐시 초기화 이후에도 1클릭 원상복구가 가능합니다.
+ */
+export const fetchDeleteBackupLogsFromSheet = async (
+  spreadsheetId: string,
+  limit = 20
+): Promise<SheetDeleteSnapshot[]> => {
+  if (!spreadsheetId) return [];
+  try {
+    const resMetadata = await getSpreadsheetMetadataCached(spreadsheetId);
+    const existingSheets: string[] = (resMetadata.result.sheets || []).map((s: any) => s.properties.title);
+    if (!existingSheets.includes(DELETE_BACKUP_LOG_SHEET_TITLE)) {
+      return [];
+    }
+
+    const res = await getSheetValuesWithRetry(
+      spreadsheetId,
+      `'${DELETE_BACKUP_LOG_SHEET_TITLE}'!A2:H`,
+      'UNFORMATTED_VALUE'
+    );
+    const rows: any[][] = res.result.values || [];
+    const grouped = new Map<string, SheetDeleteSnapshot & {
+      _gChunks: { idx: number; rows: any[][] }[];
+      _dChunks: { idx: number; rows: any[][] }[];
+      _rChunks: { idx: number; rows: any[][] }[];
+    }>();
+
+    rows.forEach((r) => {
+      const snapshotId = String(r?.[0] ?? '').trim();
+      const deletedAt = String(r?.[1] ?? '').trim();
+      const sessionTitle = String(r?.[2] ?? '').trim();
+      const gameId = String(r?.[3] ?? '').trim();
+      const kind = String(r?.[4] ?? '').trim();
+      const rowPos = Number(r?.[5] ?? 0) || 0;
+      const chunkIdx = Number(r?.[6] ?? 0) || 0;
+      const jsonStr = String(r?.[7] ?? '');
+      if (!snapshotId || !gameId) return;
+
+      let acc = grouped.get(snapshotId);
+      if (!acc) {
+        acc = {
+          snapshotId,
+          deletedAt,
+          spreadsheetId,
+          sessionTitle,
+          gameId,
+          displayTime: deletedAt,
+          resultsSummary: [],
+          globalRows: [],
+          sessionDataRows: [],
+          rawSummaryRows: [],
+          rawRowIndex: 0,
+          sheetBackupLogged: true,
+          status: 'completed',
+          progressFlags: { globalDeleted: true, sessionDataDeleted: true, rawDeleted: true },
+          source: 'sheet_log',
+          _gChunks: [],
+          _dChunks: [],
+          _rChunks: [],
+        };
+        grouped.set(snapshotId, acc);
       }
 
-      if (startIndex !== -1 && count > 0) {
-        const sheetObj = res.result.sheets.find((s: any) => s.properties.title === target.title);
-        if (sheetObj) {
-          const sheetId = sheetObj.properties.sheetId;
-          requests.push({
-            deleteDimension: {
-              range: {
-                sheetId: sheetId,
-                dimension: 'ROWS',
-                startIndex: startIndex,
-                endIndex: startIndex + count
-              }
-            }
+      try {
+        const parsed = jsonStr ? JSON.parse(jsonStr) : null;
+        if (kind === 'META' && parsed && typeof parsed === 'object') {
+          if (parsed.displayTime) acc.displayTime = parsed.displayTime;
+          if (Array.isArray(parsed.resultsSummary)) acc.resultsSummary = parsed.resultsSummary;
+          if (typeof parsed.rawRowIndex === 'number') acc.rawRowIndex = parsed.rawRowIndex;
+        } else if (kind === 'RESTORED') {
+          acc.status = 'restored';
+          acc.restoredAt = deletedAt;
+        } else if (kind === 'GLOBAL' && Array.isArray(parsed)) {
+          acc._gChunks.push({ idx: chunkIdx, rows: parsed });
+        } else if (kind === 'SESSION_DATA' && Array.isArray(parsed)) {
+          acc._dChunks.push({ idx: chunkIdx, rows: parsed });
+        } else if (kind === 'RAW' && Array.isArray(parsed)) {
+          acc.rawRowIndex = rowPos;
+          acc._rChunks.push({ idx: chunkIdx, rows: parsed });
+        }
+      } catch (parseErr) {
+        console.warn(`[fetchDeleteBackupLogsFromSheet] 스냅샷 '${snapshotId}' 파싱 오류:`, parseErr);
+      }
+    });
+
+    const snapshots: SheetDeleteSnapshot[] = Array.from(grouped.values())
+      .map(({ _gChunks, _dChunks, _rChunks, ...snap }) => {
+        snap.globalRows = _gChunks.sort((a, b) => a.idx - b.idx).flatMap((c) => c.rows);
+        snap.sessionDataRows = _dChunks.sort((a, b) => a.idx - b.idx).flatMap((c) => c.rows);
+        snap.rawSummaryRows = _rChunks.sort((a, b) => a.idx - b.idx).flatMap((c) => c.rows);
+        return snap;
+      })
+      .sort((a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime())
+      .slice(0, limit);
+
+    return snapshots;
+  } catch (err) {
+    console.warn('시트 삭제 백업 로그 조회 실패:', err);
+    return [];
+  }
+};
+
+/**
+ * 삭제 직전 백업 스냅샷(로컬 또는 구글 시트 '삭제 백업 로그 (시스템)')을 바탕으로
+ * 3개 시트('전체 국별기록 (데이터)', '회차 (데이터)', '회차 (raw)')를 멱등하게 원상 복구(Undo)합니다.
+ * 이미 복구되어 있는 시트는 자동으로 건너뛰므로 부분 실패 복구에도 100% 안전합니다.
+ */
+export const restoreDeletedGameSnapshotToSheets = async (
+  spreadsheetId: string,
+  snapshot: SheetDeleteSnapshot,
+  options: {
+    recalculateRatings?: boolean;
+    syncKml?: boolean;
+    updateStatsHeader?: boolean;
+    onProgress?: (pct: number, message: string) => void;
+  } = {}
+): Promise<RestoreDeletedGameResult> => {
+  const cleanGameId = String(snapshot?.gameId || '').trim();
+  const cleanSessionTitle = String(snapshot?.sessionTitle || '')
+    .replace(/\s*\((?:raw|데이터|멤버|상세기록)\)/g, '')
+    .trim();
+
+  const emptyRes: RestoreDeletedGameResult = {
+    snapshotId: snapshot?.snapshotId || '',
+    gameId: cleanGameId,
+    sessionTitle: cleanSessionTitle,
+    globalRestoredRows: 0,
+    sessionDataRestoredRows: 0,
+    rawRestoredRows: 0,
+    statsUpdated: false,
+    ratingsRecalculated: false,
+    kmlSynced: false,
+  };
+  if (!spreadsheetId || !cleanGameId) return emptyRes;
+
+  const progress = (pct: number, msg: string) => {
+    try {
+      options.onProgress?.(pct, msg);
+    } catch {}
+  };
+
+  progress(10, '복구 대상 시트 현재 상태 확인 중...');
+  const resMeta = await getSpreadsheetMetadataCached(spreadsheetId, { forceRefresh: true });
+  const existingSheets: string[] = (resMeta.result.sheets || []).map((s: any) => s.properties.title);
+
+  const globalTitle = '전체 국별기록 (데이터)';
+  const detailTitle = cleanSessionTitle ? `${cleanSessionTitle} (데이터)` : '';
+  const rawTitle = cleanSessionTitle ? `${cleanSessionTitle} (raw)` : '';
+
+  const checkRanges: string[] = [];
+  const checkKeys: ('global' | 'detail' | 'raw')[] = [];
+  if (existingSheets.includes(globalTitle)) {
+    checkRanges.push(`'${globalTitle}'!B2:B`);
+    checkKeys.push('global');
+  }
+  if (detailTitle && existingSheets.includes(detailTitle)) {
+    checkRanges.push(`'${detailTitle}'!B2:B`);
+    checkKeys.push('detail');
+  }
+  if (rawTitle && existingSheets.includes(rawTitle)) {
+    checkRanges.push(`'${rawTitle}'!F2:W`);
+    checkKeys.push('raw');
+  }
+
+  let globalIds = new Set<string>();
+  let detailIds = new Set<string>();
+  let currentRawFW: any[][] = [];
+
+  if (checkRanges.length > 0) {
+    const vals = await batchGetSheetValues(spreadsheetId, checkRanges);
+    checkKeys.forEach((key, idx) => {
+      const rows = vals[idx] || [];
+      if (key === 'global') {
+        rows.forEach((r) => {
+          const id = String(r?.[0] ?? '').trim();
+          if (id) globalIds.add(id);
+        });
+      } else if (key === 'detail') {
+        rows.forEach((r) => {
+          const id = String(r?.[0] ?? '').trim();
+          if (id) detailIds.add(id);
+        });
+      } else if (key === 'raw') {
+        currentRawFW = rows;
+      }
+    });
+  }
+
+  let globalRestoredRows = 0;
+  let sessionDataRestoredRows = 0;
+  let rawRestoredRows = 0;
+  let finalRawCount: number | null = null;
+
+  // 1. '전체 국별기록 (데이터)' 복원 (이미 존재하면 스킵)
+  progress(30, '전체 국별기록 (데이터) 복원 중...');
+  if (
+    existingSheets.includes(globalTitle) &&
+    Array.isArray(snapshot.globalRows) &&
+    snapshot.globalRows.length > 0 &&
+    !globalIds.has(cleanGameId)
+  ) {
+    await window.gapi.client.sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: `'${globalTitle}'!A:V`,
+      valueInputOption: 'USER_ENTERED',
+      insertDataOption: 'INSERT_ROWS',
+      resource: { values: snapshot.globalRows },
+    });
+    globalRestoredRows = snapshot.globalRows.length;
+  }
+
+  // 2. '제 n회 yymmdd (데이터)' 복원 (이미 존재하면 스킵)
+  progress(45, '회차 (데이터) 시트 복원 중...');
+  if (
+    detailTitle &&
+    existingSheets.includes(detailTitle) &&
+    Array.isArray(snapshot.sessionDataRows) &&
+    snapshot.sessionDataRows.length > 0 &&
+    !detailIds.has(cleanGameId)
+  ) {
+    await window.gapi.client.sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: `'${detailTitle}'!A:V`,
+      valueInputOption: 'USER_ENTERED',
+      insertDataOption: 'INSERT_ROWS',
+      resource: { values: snapshot.sessionDataRows },
+    });
+    sessionDataRestoredRows = snapshot.sessionDataRows.length;
+  }
+
+  // 3. '제 n회 yymmdd (raw)' F2:W 원래 위치에 멱등 복원 (A2:E20 수식 무결성 100% 보존)
+  progress(60, '(raw) 시트 대국 요약 원래 위치로 복원 중...');
+  if (
+    rawTitle &&
+    existingSheets.includes(rawTitle) &&
+    Array.isArray(snapshot.rawSummaryRows) &&
+    snapshot.rawSummaryRows.length > 0
+  ) {
+    const { nextRows, insertedCount } = insertRawSummaryRowsAtOriginalIndex(
+      currentRawFW,
+      snapshot.rawSummaryRows,
+      snapshot.rawRowIndex,
+      cleanGameId,
+      18
+    );
+    finalRawCount = nextRows.length;
+    if (insertedCount > 0) {
+      await window.gapi.client.sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `'${rawTitle}'!F2:W${1 + nextRows.length}`,
+        valueInputOption: 'USER_ENTERED',
+        resource: { values: nextRows },
+      });
+      rawRestoredRows = insertedCount;
+    }
+  }
+
+  // 4. '통계' 시트 국수 헤더 재동기화
+  let statsUpdated = false;
+  if (options.updateStatsHeader !== false && cleanSessionTitle && finalRawCount !== null) {
+    progress(72, "'통계' 시트 국수 헤더 복구 중...");
+    try {
+      await syncSessionUmaToStatsSheet(spreadsheetId, cleanSessionTitle, [], finalRawCount);
+      statsUpdated = true;
+    } catch (e) {
+      console.warn('복구 후 통계 헤더 갱신 실패 (무시 가능):', e);
+    }
+  }
+
+  // 5. '레이팅' 및 '레이팅 이력' 재계산
+  let ratingsRecalculated = false;
+  let updatedRatings: Record<string, PlayerRating> | undefined = undefined;
+  if (options.recalculateRatings !== false) {
+    progress(84, '레이팅 및 이력 시트 재계산 중...');
+    try {
+      const ratingRes = await recalculateAndSyncAllRatings(spreadsheetId);
+      if (ratingRes.success) {
+        ratingsRecalculated = true;
+        updatedRatings = ratingRes.ratings;
+      }
+    } catch (e) {
+      console.warn('복구 후 레이팅 재계산 실패 (무시 가능):', e);
+    }
+  }
+
+  // 6. KML 재동기화 (rawSummaryRows 기반)
+  let kmlSynced = false;
+  let kmlAlreadySynced = false;
+  if (options.syncKml !== false && Array.isArray(snapshot.rawSummaryRows) && snapshot.rawSummaryRows.length > 0) {
+    progress(92, 'KML 기록 재동기화 중...');
+    try {
+      const r0 = snapshot.rawSummaryRows[0];
+      const kmlPlayers: KmlSyncGamePlayerInput[] = [];
+      for (let i = 0; i < 4; i++) {
+        const off = 2 + i * 4;
+        const pName = String(r0?.[off] ?? '').trim();
+        if (pName) {
+          kmlPlayers.push({
+            name: pName,
+            rank: Number(r0?.[off + 1]) || i + 1,
+            score: Number(String(r0?.[off + 2] ?? '0').replace(/,/g, '')) || 0,
+            wind: i,
           });
         }
       }
+      if (kmlPlayers.length === 4) {
+        const scoreSum = kmlPlayers.reduce((acc, p) => acc + p.score, 0);
+        const computedCommonPoint = scoreSum < 100000 ? 100000 - scoreSum : 0;
+        const kmlRes = await syncGamesToKmlViaWorker([
+          {
+            gameId: cleanGameId,
+            sessionName: cleanSessionTitle,
+            timestamp: parseSheetGameTimestampIso(cleanGameId, String(r0?.[1] ?? '')),
+            gameLength: 1,
+            commonPoint: computedCommonPoint,
+            players: kmlPlayers,
+          },
+        ]);
+        kmlSynced = Boolean(kmlRes.success && kmlRes.uploadedCount > 0);
+        kmlAlreadySynced = Boolean(kmlRes.success && kmlRes.uploadedCount === 0 && kmlRes.skippedCount > 0);
+      }
+    } catch (e) {
+      console.warn('복구 후 KML 재동기화 실패 (무시 가능):', e);
     }
   }
 
-  if (requests.length > 0) {
-    try {
-      await window.gapi.client.sheets.spreadsheets.batchUpdate({
+  // 7. 로컬 스냅샷 및 시트 백업 로그에 복구 완료 이력 남기기
+  const restoredAt = new Date().toISOString();
+  updateSheetDeleteSnapshot(snapshot.snapshotId, {
+    status: 'restored',
+    restoredAt,
+  });
+  try {
+    if (existingSheets.includes(DELETE_BACKUP_LOG_SHEET_TITLE)) {
+      await window.gapi.client.sheets.spreadsheets.values.append({
         spreadsheetId,
-        resource: { requests }
+        range: `'${DELETE_BACKUP_LOG_SHEET_TITLE}'!A:H`,
+        valueInputOption: 'RAW',
+        insertDataOption: 'INSERT_ROWS',
+        resource: {
+          values: [[snapshot.snapshotId, restoredAt, cleanSessionTitle, cleanGameId, 'RESTORED', 0, 0, '{}']],
+        },
       });
-      invalidateSpreadsheetMetadataCache(spreadsheetId);
-      console.log(`구글 시트 대국 ID(${gameId}) 삭제 완료!`);
-      deleteGameFromKmlViaWorker(gameId).catch(() => {});
-      notifyWorkerCacheInvalidate();
-    } catch (err) {
-      console.error("구글 시트 행 삭제 batchUpdate 실패:", err);
-      throw err;
+    }
+  } catch (_) {}
+
+  progress(97, '캐시 무효화 중...');
+  invalidateSpreadsheetMetadataCache(spreadsheetId);
+  notifyWorkerCacheInvalidate(cleanSessionTitle || undefined);
+
+  return {
+    snapshotId: snapshot.snapshotId,
+    gameId: cleanGameId,
+    sessionTitle: cleanSessionTitle,
+    globalRestoredRows,
+    sessionDataRestoredRows,
+    rawRestoredRows,
+    statsUpdated,
+    ratingsRecalculated,
+    updatedRatings,
+    kmlSynced,
+    kmlAlreadySynced,
+  };
+};
+
+/**
+ * 스프레드시트 3곳('전체 국별기록 (데이터)', '제 n회 yymmdd (데이터)', '제 n회 yymmdd (raw)')에서
+ * 특정 대국 ID를 안전하게 제거하고, 통계 국수 헤더·레이팅·KML·캐시까지 일괄 정리합니다.
+ *
+ * [실전 시트 보호 장치]
+ * 1. 삭제 전 비정상 대량 매칭 차단 가드레일(validateDeletionSafetyLimits) 적용
+ * 2. 삭제 직전 원본 3개 시트 행 전체를 로컬(sheet_delete_snapshots) + 구글 시트 숨김 탭('삭제 백업 로그 (시스템)')에 2중 선행 백업
+ *    (구글 시트 사전 백업 실패 시 본 시트를 1셀도 건드리지 않고 즉시 중단 - Fail-Closed)
+ * 3. '(raw)' 시트는 A2:E20에 멤버 명단과 수식이 존재하므로 절대 deleteDimension을 쓰지 않고
+ *    F2:W 영역만 필터링·위로 압축 후 꼬리 행을 clear하여 수식 무결성을 100% 보장합니다.
+ */
+export const deleteGameFromSheets = async (
+  spreadsheetId: string,
+  gameId: string,
+  timestamp?: string,
+  options: DeleteGameFromSheetsOptions = {}
+): Promise<DeleteGameFromSheetsResult> => {
+  const cleanGameId = String(gameId || '').trim();
+  const emptyResult: DeleteGameFromSheetsResult = {
+    gameId: cleanGameId,
+    sessionTitle: options.sessionTitle || '',
+    sheetBackupLogged: false,
+    globalDeletedRows: 0,
+    sessionDataDeletedRows: 0,
+    rawDeletedRows: 0,
+    remainingRawGamesCount: null,
+    statsUpdated: false,
+    ratingsRecalculated: false,
+    kmlDeleted: false,
+  };
+  if (!spreadsheetId || !cleanGameId) return emptyResult;
+
+  const progress = (pct: number, msg: string) => {
+    try {
+      options.onProgress?.(pct, msg);
+    } catch {}
+  };
+
+  progress(8, '스프레드시트 메타데이터 확인 중...');
+  const resMeta = await getSpreadsheetMetadataCached(spreadsheetId, { forceRefresh: true });
+  const sheets: any[] = resMeta.result.sheets || [];
+  const existingSheets: string[] = sheets.map((s: any) => s.properties.title);
+  const sheetByTitle = new Map<string, any>();
+  sheets.forEach((s: any) => sheetByTitle.set(s.properties.title, s));
+
+  let cleanSessionTitle = options.sessionTitle
+    ? options.sessionTitle.replace(/\s*\((?:raw|데이터|멤버|상세기록)\)/g, '').trim()
+    : '';
+
+  const globalTitle = '전체 국별기록 (데이터)';
+  let globalBPValues: any[][] = [];
+
+  progress(15, '전체 국별기록에서 대상 대국 탐색 중...');
+  if (existingSheets.includes(globalTitle)) {
+    try {
+      const globalRes = await getSheetValuesWithRetry(spreadsheetId, `'${globalTitle}'!B:P`);
+      globalBPValues = globalRes.result.values || [];
+    } catch (e) {
+      console.warn('전체 국별기록 조회 실패:', e);
     }
   }
+
+  // sessionTitle 미지정 시 전체 국별기록 P열(소속 회차)에서 정확한 회차명 역추적
+  if (!cleanSessionTitle && globalBPValues.length > 1) {
+    for (let i = 1; i < globalBPValues.length; i++) {
+      if (String(globalBPValues[i]?.[0] ?? '').trim() === cleanGameId) {
+        const sessFromRow = String(globalBPValues[i]?.[14] ?? '')
+          .replace(/\s*\((?:raw|데이터|멤버|상세기록)\)/g, '')
+          .trim();
+        if (sessFromRow) {
+          cleanSessionTitle = sessFromRow;
+          break;
+        }
+      }
+    }
+  }
+
+  // 그래도 회차명을 못 찾았으면 timestamp(KST yymmdd) 기반 폴백 탐색
+  if (!cleanSessionTitle && timestamp) {
+    const p = getKSTNowParts(timestamp);
+    const yymmdd = `${p.yearStr.slice(-2)}${p.monthStr}${p.dayStr}`;
+    const matchedRaw = existingSheets.find((t) => t.includes(yymmdd) && t.includes('(raw)'));
+    const matchedData = existingSheets.find((t) => t.includes(yymmdd) && t.includes('(데이터)'));
+    const found = matchedRaw || matchedData || '';
+    if (found) {
+      cleanSessionTitle = found.replace(/\s*\((?:raw|데이터|멤버|상세기록)\)/g, '').trim();
+    }
+  }
+
+  const detailTitle = cleanSessionTitle ? `${cleanSessionTitle} (데이터)` : '';
+  const rawTitle = cleanSessionTitle ? `${cleanSessionTitle} (raw)` : '';
+
+  // 1. 회차 (데이터) B열 및 (raw) F2:W 동시 조회
+  progress(22, '회차 데이터 및 (raw) 시트 탐색 중...');
+  let detailBValues: any[][] = [];
+  let rawFWValues: any[][] = [];
+
+  const sessionReadRanges: string[] = [];
+  const sessionReadKeys: ('detail' | 'raw')[] = [];
+  if (detailTitle && existingSheets.includes(detailTitle)) {
+    sessionReadRanges.push(`'${detailTitle}'!B:B`);
+    sessionReadKeys.push('detail');
+  }
+  if (rawTitle && existingSheets.includes(rawTitle)) {
+    sessionReadRanges.push(`'${rawTitle}'!F2:W`);
+    sessionReadKeys.push('raw');
+  }
+
+  if (sessionReadRanges.length > 0) {
+    const batchVals = await batchGetSheetValues(spreadsheetId, sessionReadRanges);
+    sessionReadKeys.forEach((key, idx) => {
+      if (key === 'detail') detailBValues = batchVals[idx] || [];
+      else if (key === 'raw') rawFWValues = batchVals[idx] || [];
+    });
+  }
+
+  // 2. 삭제 대상 행 범위 계산 (헤더 0행 보호 + 내림차순)
+  const globalColB = globalBPValues.map((row) => [row?.[0] ?? '']);
+  const globalRanges = existingSheets.includes(globalTitle) && globalBPValues.length > 1
+    ? buildDescendingRowDeletionRanges(globalColB, cleanGameId, 1)
+    : [];
+  const detailRanges = detailTitle && existingSheets.includes(detailTitle) && detailBValues.length > 1
+    ? buildDescendingRowDeletionRanges(detailBValues, cleanGameId, 1)
+    : [];
+
+  const globalMatchCount = globalRanges.reduce((sum, r) => sum + (r.endIndex - r.startIndex), 0);
+  const detailMatchCount = detailRanges.reduce((sum, r) => sum + (r.endIndex - r.startIndex), 0);
+
+  let rawMatchRows: any[][] = [];
+  let rawFirstMatchIndex = 0;
+  let compactedRaw: { remainingRows: any[][]; removedCount: number; originalRowCount: number } | null = null;
+
+  if (rawTitle && existingSheets.includes(rawTitle)) {
+    compactedRaw = compactRawSummaryRows(rawFWValues, cleanGameId, 18);
+    let nonEmptyIdx = 0;
+    let foundFirst = false;
+    for (const row of rawFWValues) {
+      const arr = Array.isArray(row) ? row : [];
+      if (arr.every((c) => String(c ?? '').trim() === '')) continue;
+      if (String(arr[0] ?? '').trim() === cleanGameId) {
+        if (!foundFirst) {
+          rawFirstMatchIndex = nonEmptyIdx;
+          foundFirst = true;
+        }
+        const padded: any[] = [];
+        for (let c = 0; c < 18; c++) {
+          padded.push(arr[c] !== undefined && arr[c] !== null ? arr[c] : '');
+        }
+        rawMatchRows.push(padded);
+      }
+      nonEmptyIdx++;
+    }
+  }
+
+  const rawMatchCount = compactedRaw?.removedCount || 0;
+
+  // 2.5. 삭제할 행이 전혀 없으면 조기 종료
+  if (globalMatchCount === 0 && detailMatchCount === 0 && rawMatchCount === 0) {
+    return {
+      ...emptyResult,
+      sessionTitle: cleanSessionTitle,
+      remainingRawGamesCount: compactedRaw ? compactedRaw.remainingRows.length : null,
+    };
+  }
+
+  // 2.6. [안전 가드레일] 비정상 대량 매칭 사전 차단 (본 시트 무접촉 Abort)
+  const safetyCheck = validateDeletionSafetyLimits({
+    globalRowCount: globalMatchCount,
+    sessionDataRowCount: detailMatchCount,
+    rawRowCount: rawMatchCount,
+  });
+  if (!safetyCheck.ok) {
+    throw new Error(safetyCheck.reason || '안전 상한 초과로 시트 삭제가 중단되었습니다.');
+  }
+
+  // 2.7. [사전 스냅샷 수집] 삭제 대상 원본 A:V 행만 정밀 조회하여 100% 원형 백업 확보
+  progress(30, '삭제 전 원본 데이터 안전 스냅샷 백업 중...');
+  const exactFetchRanges: string[] = [];
+  const exactFetchMeta: { kind: 'global' | 'detail' }[] = [];
+
+  // 오름차순(원래 행 순서)으로 읽어 복원 시 순서 유지
+  [...globalRanges].reverse().forEach((rng) => {
+    exactFetchRanges.push(`'${globalTitle}'!A${rng.startIndex + 1}:V${rng.endIndex}`);
+    exactFetchMeta.push({ kind: 'global' });
+  });
+  [...detailRanges].reverse().forEach((rng) => {
+    exactFetchRanges.push(`'${detailTitle}'!A${rng.startIndex + 1}:V${rng.endIndex}`);
+    exactFetchMeta.push({ kind: 'detail' });
+  });
+
+  const backupGlobalRows: any[][] = [];
+  const backupSessionDataRows: any[][] = [];
+  if (exactFetchRanges.length > 0) {
+    const exactVals = await batchGetSheetValues(spreadsheetId, exactFetchRanges);
+    exactFetchMeta.forEach((m, idx) => {
+      const rows = exactVals[idx] || [];
+      if (m.kind === 'global') backupGlobalRows.push(...rows);
+      else backupSessionDataRows.push(...rows);
+    });
+  }
+
+  // 스냅샷 표시용 결과 요약 추출
+  const resultsSummary: { name: string; rank: number; score: number; uma: number }[] = [];
+  let displayTime = '';
+  if (rawMatchRows.length > 0) {
+    const r0 = rawMatchRows[0];
+    displayTime = String(r0[1] ?? '').trim();
+    for (let i = 0; i < 4; i++) {
+      const off = 2 + i * 4;
+      const pName = String(r0[off] ?? '').trim();
+      if (pName) {
+        resultsSummary.push({
+          name: pName,
+          rank: Number(r0[off + 1]) || i + 1,
+          score: Number(String(r0[off + 2] ?? '0').replace(/,/g, '')) || 0,
+          uma: parseFloat(String(r0[off + 3] ?? '0').replace(/,/g, '')) || 0,
+        });
+      }
+    }
+  } else if (backupSessionDataRows.length > 0 || backupGlobalRows.length > 0) {
+    const src = backupSessionDataRows.length > 0 ? backupSessionDataRows : backupGlobalRows;
+    displayTime = String(src[0]?.[0] ?? '').trim();
+    const byPlayer = new Map<string, { name: string; rank: number; score: number; uma: number }>();
+    src.forEach((r) => {
+      const pName = String(r?.[5] ?? '').trim();
+      if (!pName) return;
+      byPlayer.set(pName, {
+        name: pName,
+        score: parseInt(String(r?.[8] ?? '0').replace(/,/g, ''), 10) || 0,
+        rank: parseInt(String(r?.[13] ?? '1'), 10) || 1,
+        uma: parseFloat(String(r?.[14] ?? '0').replace(/,/g, '')) || 0,
+      });
+    });
+    resultsSummary.push(...Array.from(byPlayer.values()));
+  }
+
+  const snapshotId = `sdel_${Date.now()}_${cleanGameId}`;
+  const snapshot: SheetDeleteSnapshot = {
+    snapshotId,
+    deletedAt: new Date().toISOString(),
+    spreadsheetId,
+    sessionTitle: cleanSessionTitle,
+    gameId: cleanGameId,
+    displayTime: displayTime || new Date(Number(cleanGameId) || Date.now()).toLocaleString('ko-KR'),
+    resultsSummary,
+    globalRows: backupGlobalRows,
+    sessionDataRows: backupSessionDataRows,
+    rawSummaryRows: rawMatchRows,
+    rawRowIndex: rawFirstMatchIndex,
+    sheetBackupLogged: false,
+    status: 'pending',
+    progressFlags: {
+      globalDeleted: false,
+      sessionDataDeleted: false,
+      rawDeleted: false,
+    },
+    source: 'local',
+  };
+
+  // Layer 1: 로컬 스토리지 사전 스냅샷 저장
+  saveSheetDeleteSnapshot(snapshot, 20);
+
+  // Layer 2: 구글 시트 숨김 탭('삭제 백업 로그 (시스템)')에 사전 백업 (Fail-Closed!)
+  let sheetBackupLogged = false;
+  if (!options.skipSheetBackupLog) {
+    progress(38, "구글 시트 '삭제 백업 로그'에 사전 백업 기록 중...");
+    try {
+      await appendDeleteSnapshotToBackupLogSheet(spreadsheetId, snapshot);
+      sheetBackupLogged = true;
+      updateSheetDeleteSnapshot(snapshotId, { sheetBackupLogged: true });
+    } catch (bakErr: any) {
+      updateSheetDeleteSnapshot(snapshotId, {
+        status: 'partial_error',
+        errorMessage: `사전 백업 시트 기록 실패로 삭제 중단: ${bakErr?.message || String(bakErr)}`,
+      });
+      throw new Error(
+        `시트 보호를 위해 삭제를 중단했습니다: 삭제 전 백업 시트('${DELETE_BACKUP_LOG_SHEET_TITLE}') 기록에 실패하여 원본 시트를 변경하지 않았습니다. (${bakErr?.result?.error?.message || bakErr?.message || '알 수 없는 오류'})`
+      );
+    }
+  }
+
+  // 3. 본 시트 삭제 실행 (단계별 진행 플래그 기록 → 중간 오류 시 1클릭 복구 가능)
+  let globalDeletedRows = 0;
+  let sessionDataDeletedRows = 0;
+  let rawDeletedRows = 0;
+  let remainingRawGamesCount: number | null = compactedRaw ? compactedRaw.remainingRows.length : null;
+
+  try {
+    const deleteRequests: any[] = [];
+    if (globalRanges.length > 0) {
+      const globalSheetId = sheetByTitle.get(globalTitle)?.properties?.sheetId;
+      if (globalSheetId !== undefined) {
+        globalRanges.forEach((rng) => {
+          globalDeletedRows += rng.endIndex - rng.startIndex;
+          deleteRequests.push({
+            deleteDimension: {
+              range: {
+                sheetId: globalSheetId,
+                dimension: 'ROWS',
+                startIndex: rng.startIndex,
+                endIndex: rng.endIndex,
+              },
+            },
+          });
+        });
+      }
+    }
+
+    if (detailRanges.length > 0) {
+      const detailSheetId = sheetByTitle.get(detailTitle)?.properties?.sheetId;
+      if (detailSheetId !== undefined) {
+        detailRanges.forEach((rng) => {
+          sessionDataDeletedRows += rng.endIndex - rng.startIndex;
+          deleteRequests.push({
+            deleteDimension: {
+              range: {
+                sheetId: detailSheetId,
+                dimension: 'ROWS',
+                startIndex: rng.startIndex,
+                endIndex: rng.endIndex,
+              },
+            },
+          });
+        });
+      }
+    }
+
+    progress(48, '국별기록 시트에서 대국 행 제거 중...');
+    if (deleteRequests.length > 0) {
+      await window.gapi.client.sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        resource: { requests: deleteRequests },
+      });
+      invalidateSpreadsheetMetadataCache(spreadsheetId);
+      updateSheetDeleteSnapshot(snapshotId, {
+        progressFlags: {
+          globalDeleted: globalDeletedRows > 0,
+          sessionDataDeleted: sessionDataDeletedRows > 0,
+          rawDeleted: false,
+        },
+      });
+    }
+
+    // '(raw)' F2:W 영역만 안전 압축 및 꼬리 클리어 (A2:E20 수식 무결성 100% 보존)
+    progress(60, '(raw) 시트 대국 요약 안전 정리 중...');
+    if (rawTitle && existingSheets.includes(rawTitle) && compactedRaw && compactedRaw.removedCount > 0) {
+      const { remainingRows, removedCount, originalRowCount } = compactedRaw;
+      rawDeletedRows = removedCount;
+      remainingRawGamesCount = remainingRows.length;
+
+      if (remainingRows.length > 0) {
+        await window.gapi.client.sheets.spreadsheets.values.update({
+          spreadsheetId,
+          range: `'${rawTitle}'!F2:W${1 + remainingRows.length}`,
+          valueInputOption: 'USER_ENTERED',
+          resource: {
+            values: remainingRows,
+          },
+        });
+      }
+      const clearStartRow = 2 + remainingRows.length;
+      const clearEndRow = Math.max(1 + originalRowCount, clearStartRow);
+      await window.gapi.client.sheets.spreadsheets.values.clear({
+        spreadsheetId,
+        range: `'${rawTitle}'!F${clearStartRow}:W${clearEndRow}`,
+      });
+      updateSheetDeleteSnapshot(snapshotId, {
+        progressFlags: {
+          globalDeleted: globalDeletedRows > 0,
+          sessionDataDeleted: sessionDataDeletedRows > 0,
+          rawDeleted: true,
+        },
+      });
+    }
+  } catch (delErr: any) {
+    updateSheetDeleteSnapshot(snapshotId, {
+      status: 'partial_error',
+      errorMessage: delErr?.result?.error?.message || delErr?.message || String(delErr),
+    });
+    throw delErr;
+  }
+
+  // 4. '통계' 시트 회차 국수 헤더 갱신
+  let statsUpdated = false;
+  if (
+    options.updateStatsHeader !== false &&
+    cleanSessionTitle &&
+    remainingRawGamesCount !== null
+  ) {
+    progress(72, "'통계' 시트 국수 헤더 갱신 중...");
+    try {
+      await syncSessionUmaToStatsSheet(
+        spreadsheetId,
+        cleanSessionTitle,
+        [],
+        remainingRawGamesCount
+      );
+      statsUpdated = true;
+    } catch (statsErr) {
+      console.warn("대국 삭제 후 '통계' 시트 헤더 갱신 실패 (무시 가능):", statsErr);
+    }
+  }
+
+  // 5. '레이팅' 및 '레이팅 이력' 시트 전수 재계산
+  let ratingsRecalculated = false;
+  let updatedRatings: Record<string, PlayerRating> | undefined = undefined;
+  if (options.recalculateRatings !== false) {
+    progress(84, '레이팅 및 이력 시트 전수 재계산 중...');
+    try {
+      const ratingRes = await recalculateAndSyncAllRatings(spreadsheetId);
+      if (ratingRes.success) {
+        ratingsRecalculated = true;
+        updatedRatings = ratingRes.ratings;
+      }
+    } catch (rErr) {
+      console.warn('대국 삭제 후 레이팅 재계산 실패 (무시 가능):', rErr);
+    }
+  }
+
+  // 6. KML 연동 기록 삭제
+  let kmlDeleted = false;
+  let kmlNotFound = false;
+  let kmlError: string | undefined = undefined;
+  if (options.deleteFromKml !== false) {
+    progress(92, 'KML 기록 연동 정리 중...');
+    try {
+      const kmlDelRes = await deleteGameFromKmlViaWorker(cleanGameId);
+      kmlDeleted = kmlDelRes.deleted;
+      kmlNotFound = Boolean(kmlDelRes.notFound);
+      if (!kmlDelRes.ok) {
+        kmlError = kmlDelRes.error || 'KML 삭제 실패';
+      }
+    } catch (kErr: any) {
+      kmlError = kErr?.message || 'KML 삭제 오류';
+      console.warn('대국 삭제 후 KML 삭제 실패:', kErr);
+    }
+  }
+
+  // 7. 스냅샷 완료 처리 + 메타데이터/Worker 캐시 무효화
+  progress(97, '캐시 무효화 및 마무리 중...');
+  updateSheetDeleteSnapshot(snapshotId, { status: 'completed' });
+  invalidateSpreadsheetMetadataCache(spreadsheetId);
+  notifyWorkerCacheInvalidate(cleanSessionTitle || undefined);
+
+  console.log(
+    `[deleteGameFromSheets] 완료 (snapshotId=${snapshotId}, gameId=${cleanGameId}, session=${cleanSessionTitle}): ` +
+      `전체=${globalDeletedRows}행, 회차데이터=${sessionDataDeletedRows}행, raw=${rawDeletedRows}건, ` +
+      `남은국=${remainingRawGamesCount}, 시트백업=${sheetBackupLogged}, 레이팅재계산=${ratingsRecalculated}, KML=${kmlDeleted ? '삭제' : (kmlError ? `오류(${kmlError})` : '미등록')}`
+  );
+
+  return {
+    gameId: cleanGameId,
+    sessionTitle: cleanSessionTitle,
+    snapshotId,
+    sheetBackupLogged,
+    globalDeletedRows,
+    sessionDataDeletedRows,
+    rawDeletedRows,
+    remainingRawGamesCount,
+    statsUpdated,
+    ratingsRecalculated,
+    updatedRatings,
+    kmlDeleted,
+    kmlNotFound,
+    kmlError,
+  };
 };
 
 /**
