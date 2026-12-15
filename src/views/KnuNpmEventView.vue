@@ -48,7 +48,6 @@ import { loadStaticEventState } from '@/services/knuNpmEventService';
 import EventPlayerModal from '@/components/event/EventPlayerModal.vue';
 import EventMatchDetailModal from '@/components/event/EventMatchDetailModal.vue';
 import EventGameLogsTab from '@/components/event/EventGameLogsTab.vue';
-import EventMvpTab from '@/components/event/EventMvpTab.vue';
 
 ChartJS.register(Title, Tooltip, Legend, LineElement, LinearScale, PointElement, CategoryScale);
 
@@ -65,13 +64,9 @@ const router = useRouter();
 const route = useRoute();
 const tr = createEventTranslator(() => props.eventLocale);
 
-type EventTab = 'standings' | 'stats' | 'gamelogs' | 'mvp' | 'schedule' | 'rosters' | 'rules';
+type EventTab = 'standings' | 'stats' | 'gamelogs' | 'schedule' | 'rosters' | 'rules';
 const activeTab = ref<EventTab>('standings');
 const focusGameLogKey = ref<string | null>(null);
-const openGameLogInTab = (matchKey: string) => {
-  focusGameLogKey.value = matchKey;
-  activeTab.value = 'gamelogs';
-};
 const selectedRound = ref<number>(1);
 const scheduleViewMode = ref<'cards' | 'matrix'>('cards');
 const highlightPlayerId = ref<number | ''>('');
@@ -190,7 +185,7 @@ const applyQueryToDashboard = () => {
   isApplyingRouteQuery.value = true;
   try {
     const qTab = String(route.query.tab || '').trim();
-    if (['standings', 'stats', 'gamelogs', 'mvp', 'schedule', 'rosters', 'rules'].includes(qTab)) {
+    if (['standings', 'stats', 'gamelogs', 'schedule', 'rosters', 'rules'].includes(qTab)) {
       activeTab.value = qTab as EventTab;
     }
     const qRound = Number(route.query.round);
@@ -600,9 +595,6 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
         </button>
         <button :class="{ active: activeTab === 'gamelogs' }" @click="activeTab = 'gamelogs'">
           📋 {{ tr('tabGameLogs') }}
-        </button>
-        <button :class="{ active: activeTab === 'mvp' }" @click="activeTab = 'mvp'">
-          🏅 {{ tr('tabMvp') }}
         </button>
         <button :class="{ active: activeTab === 'schedule' }" @click="activeTab = 'schedule'">
           🀄 {{ tr('tabSchedule') }}
@@ -1068,17 +1060,6 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
           :focus-match-key="focusGameLogKey"
           @select-player="selectedPlayerId = $event"
           @clear-focus-match="focusGameLogKey = null"
-        />
-      </section>
-
-      <!-- ============================ TAB 2-3: MVP CANDIDATES ============================ -->
-      <section v-else-if="activeTab === 'mvp'" class="tab-section">
-        <EventMvpTab
-          :mvp-report="mvpReport"
-          :event-locale="eventLocale"
-          :show-name-parens="showNameParens"
-          @open-game-log="openGameLogInTab"
-          @select-player="selectedPlayerId = $event"
         />
       </section>
 
