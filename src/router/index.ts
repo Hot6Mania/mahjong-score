@@ -19,28 +19,23 @@ const routes = [
   },
   {
     path: '/preview/seat-edit',
-    name: 'preview-seat-edit',
-    component: App,
+    redirect: '/',
   },
   {
     path: '/knu-npm-2026/preview/seat-edit',
-    name: 'knu-npm-preview-seat-edit',
-    component: App,
+    redirect: '/knu-npm-2026',
   },
   {
     path: '/knu-npm-2026/test/live',
-    name: 'knu-npm-event-test-live',
-    component: App,
+    redirect: '/knu-npm-2026',
   },
   {
     path: '/knu-npm-2026/test',
-    name: 'knu-npm-event-test',
-    component: App,
+    redirect: '/knu-npm-2026',
   },
   {
     path: '/knu-npm-2026/live',
-    name: 'knu-npm-event-live',
-    component: App,
+    redirect: '/knu-npm-2026',
   },
   {
     path: '/knu-npm-2026/:tab?',
@@ -49,18 +44,15 @@ const routes = [
   },
   {
     path: '/test/live',
-    name: 'event-host-test-live',
-    component: App,
+    redirect: '/',
   },
   {
     path: '/test',
-    name: 'event-host-test',
-    component: App,
+    redirect: '/',
   },
   {
     path: '/live',
-    name: 'event-host-live',
-    component: App,
+    redirect: '/',
   },
   {
     path: '/:pathMatch(.*)*',

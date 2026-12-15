@@ -3,24 +3,13 @@ import Player from "@/components/Player.vue"
 import Panel from "@/components/Panel.vue"
 import Modal from "@/components/modals/Modal.vue"
 import StatsDashboardView from "@/views/StatsDashboardView.vue"
-import KnuNpmEventView from "@/views/KnuNpmEventView.vue"
-import EventLiveMonitorView from "@/views/EventLiveMonitorView.vue"
-import SeatEditPreviewView from "@/views/SeatEditPreviewView.vue"
-import { reactive, onMounted, onUnmounted, watch, ref, computed } from "vue"
+import { defineAsyncComponent, reactive, onMounted, onUnmounted, watch, ref, computed } from "vue"
+const KnuNpmEventView = defineAsyncComponent(() => import("@/views/KnuNpmEventView.vue"))
 import { useRouter, useRoute } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { getShortNames } from "@/utils/nameAbbreviation"
-import { isKnuNpmEventMode, isKnuNpmLiveMonitorPath, isKnuNpmSandboxMode, KNU_NPM_EVENT_TITLE } from "@/utils/eventMode"
-import { DEFAULT_ROUND_TIMER, EVENT_PLAYER_MAP, formatEventPlayerName, getMatchKey, type EventRoundTimer, type EventScoringConfig } from "@/data/knuNpm2026"
-import {
-  clearLiveTableState,
-  fetchEventStateIfChanged,
-  getSyncedNowMs,
-  submitTableResult,
-  subscribeEventStateUpdates,
-  updateSandboxQuickTimer,
-  upsertLiveTableState,
-} from "@/services/knuNpmEventService"
+import { isKnuNpmEventMode, KNU_NPM_EVENT_TITLE } from "@/utils/eventMode"
+import { DEFAULT_ROUND_TIMER, EVENT_PLAYER_MAP, formatEventPlayerName, type EventRoundTimer, type EventScoringConfig } from "@/data/knuNpm2026"
 import type { EventLocale } from "@/locales/knuNpmEvent"
 import {
   computeRoundTimerDisplay,
@@ -28,7 +17,6 @@ import {
   normalizeRoundTimer,
   splitPointTenths,
   type CompactRoundRecords,
-  type LiveTableState,
 } from "@/utils/knuNpmScoring"
 import { initGapi, initGis, initGisCodeClient, loginGoogle, loginGoogleWithCode, logoutGoogle, setGapiAccessToken, canUseGoogleRedirectFlow, shouldPreferGoogleRedirectFlow, hasPendingOAuthRedirectParams, startGoogleRedirectLogin, consumeGoogleRedirectCallback, fetchMemberList, fetchSessionMembers, saveSessionMembers, updateSessionMemberPoints, createSessionSheetIfNotExist, appendRoundRecords, appendSessionSummaryRecords, upsertSessionUmaHistory, deleteGameFromSheets, restoreDeletedGameSnapshotToSheets, getNextSessionSheetName, compareSessionDesc, addNewMembersToDb, deleteMemberFromDb, fetchMemberStats, verifySpreadsheetStructures, refreshAccessTokenViaWorker, migrateSessionSheetToNewMembers, backupSessionSheet, restoreSessionSheetFromBackup, syncSessionUmaToStatsSheet, syncStatsSheetFormatting, expandSessionSheetRowsIfNeeded, fetchRatingsFromSheet, updateMatchRatingsInSheet, recalculateAndSyncAllRatings, notifyWorkerCacheInvalidate, syncGamesToKmlViaWorker, isGoogleAuthError, isGoogleQuotaError, getSpreadsheetMetadataCached, batchGetSheetValues, getSheetValuesWithRetry, type SessionMigrationBackup, type KmlSyncGameInput } from "@/utils/googleSheets"
 import {
@@ -55,18 +43,11 @@ const { t, locale } = useI18n()
 const router = useRouter()
 const route = useRoute()
 const isEventMode = computed(() => isKnuNpmEventMode(route.path));
-const isEventSandbox = computed(() => isKnuNpmSandboxMode(route.path));
-const isEventLiveMonitor = computed(() => isKnuNpmLiveMonitorPath(route.path));
-const isSeatEditPreview = computed(
-  () => route.path === '/preview/seat-edit' || route.path === '/knu-npm-2026/preview/seat-edit'
-);
+const isEventSandbox = computed(() => false);
 const isEventCloudSaving = ref(false);
 const eventLiveSyncStatus = ref<'idle' | 'syncing' | 'synced' | 'error'>('idle');
 const eventLiveLastSyncedAt = ref<number>(0);
 const eventLiveSyncDirty = ref(false);
-let eventLiveRetryTimer: ReturnType<typeof setTimeout> | null = null;
-let eventLiveRetryAttempt = 0;
-const EVENT_LIVE_RETRY_DELAYS_MS = [3000, 8000, 15000, 30000, 45000];
 const EVENT_ACTIVE_SESSION_KEY = 'knu_npm_2026_active_session_v1';
 
 const resolveInitialEventLocale = (): EventLocale => {
@@ -155,7 +136,7 @@ const eventTimerComputed = computed(() => {
   if (!isEventMode.value || !m) return null;
   const tmr = normalizeRoundTimer(activeEventTimer.value);
   if (tmr.status === 'idle') return null;
-  return computeRoundTimerDisplay(tmr, getSyncedNowMs(m.sandbox));
+  return computeRoundTimerDisplay(tmr, Date.now());
 });
 
 const eventTimerBadge = computed(() => {
@@ -200,7 +181,7 @@ const isEventTimeLimitExpiredNow = (): boolean => {
   if (tmr.status !== 'running' || tmr.endsAt === null) {
     return false;
   }
-  const nowMs = getSyncedNowMs(activeEventMatch.value.sandbox);
+  const nowMs = Date.now();
   if (nowMs < tmr.endsAt) return false;
   const completedNow = getCompletedNonChomboHandsCount();
   if (eventTimeUpAtHandCount.value === null) {
@@ -279,35 +260,6 @@ const handleFinishEventEarly = async () => {
 let eventTimerTickInterval: ReturnType<typeof setInterval> | null = null;
 let eventTimerSyncTimeout: ReturnType<typeof setTimeout> | null = null;
 let unsubscribeEventTimerBroadcast: (() => void) | null = null;
-let isSyncingEventTimer = false;
-let lastAnnouncedTimerStartId = 0;
-
-const applyIncomingEventTimer = (rawTimer: EventRoundTimer | undefined, nextConfig?: EventScoringConfig) => {
-  const prev = normalizeRoundTimer(activeEventTimer.value);
-  const next = normalizeRoundTimer(rawTimer);
-  activeEventTimer.value = next;
-  eventTimerNowTick.value = Date.now();
-  if (nextConfig && activeEventMatch.value) {
-    activeEventMatch.value = { ...activeEventMatch.value, config: nextConfig };
-  }
-  if (
-    isEventScorerVisible.value &&
-    next.status === 'running' &&
-    next.updatedAt > 0 &&
-    next.updatedAt !== lastAnnouncedTimerStartId &&
-    (prev.status !== 'running' || prev.updatedAt !== next.updatedAt)
-  ) {
-    lastAnnouncedTimerStartId = next.updatedAt;
-    const tag = `${next.durationMinutes}+${next.extraHands}`;
-    const msg =
-      eventLocale.value === 'ja'
-        ? `⏱ 第${next.round}回戦タイマー開始！（${tag}）`
-        : eventLocale.value === 'ko'
-          ? `⏱ R${next.round} 라운드 타이머 시작! (${tag})`
-          : `⏱ R${next.round} round timer started! (${tag})`;
-    triggerToast(msg);
-  }
-};
 
 const getEventTimerPollDelayMs = (): number => {
   const st = normalizeRoundTimer(activeEventTimer.value).status;
@@ -332,20 +284,7 @@ const scheduleNextEventTimerSync = () => {
 };
 
 const syncEventTimerFromServer = async () => {
-  const m = activeEventMatch.value;
-  if (!isEventMode.value || !isEventScorerVisible.value || !m) return;
-  if (typeof document !== 'undefined' && document.hidden) return;
-  if (isSyncingEventTimer) return;
-  isSyncingEventTimer = true;
-  try {
-    const res = await fetchEventStateIfChanged(m.sandbox, eventTimerStateUpdatedAt.value);
-    if (!res.unchanged) {
-      eventTimerStateUpdatedAt.value = res.state.updatedAt;
-      applyIncomingEventTimer(res.state.config.roundTimer, res.state.config);
-    }
-  } catch {} finally {
-    isSyncingEventTimer = false;
-  }
+  // KNU 이벤트 종료 후 정적 아카이브 모드로 전환되어 서버 폴링을 수행하지 않습니다.
 };
 
 const handleEventScorerWakeSync = () => {
@@ -389,17 +328,10 @@ const syncEventScorerUrlQuery = async (matchKey: string | null, fallbackRound = 
 
 watch(
   isEventMode,
-  (evMode) => {
+  () => {
     if (unsubscribeEventTimerBroadcast) {
       unsubscribeEventTimerBroadcast();
       unsubscribeEventTimerBroadcast = null;
-    }
-    if (evMode) {
-      unsubscribeEventTimerBroadcast = subscribeEventStateUpdates(({ state: incoming, sandbox }) => {
-        if (Boolean(sandbox) !== Boolean(isEventSandbox.value)) return;
-        eventTimerStateUpdatedAt.value = Math.max(eventTimerStateUpdatedAt.value, Number(incoming.updatedAt || 0));
-        applyIncomingEventTimer(incoming.config?.roundTimer, incoming.config);
-      });
     }
   },
   { immediate: true }
@@ -423,10 +355,6 @@ watch(
     if (evMode && visible && activeEventMatch.value) {
       eventTimerStateUpdatedAt.value = 0;
       eventTimerNowTick.value = Date.now();
-      const initialTimer = normalizeRoundTimer(activeEventTimer.value);
-      if (initialTimer.status === 'running' && initialTimer.updatedAt > 0) {
-        lastAnnouncedTimerStartId = initialTimer.updatedAt;
-      }
       syncEventTimerFromServer().finally(() => {
         scheduleNextEventTimerSync();
       });
@@ -496,10 +424,6 @@ watch(
 onUnmounted(() => {
   if (eventTimerTickInterval) clearInterval(eventTimerTickInterval);
   clearEventTimerSyncSchedule();
-  if (eventLiveRetryTimer) {
-    clearTimeout(eventLiveRetryTimer);
-    eventLiveRetryTimer = null;
-  }
   if (unsubscribeEventTimerBroadcast) unsubscribeEventTimerBroadcast();
   if (autoBackupPeriodicTimer) {
     clearInterval(autoBackupPeriodicTimer);
@@ -1381,12 +1305,11 @@ onMounted(async () => {
     document.documentElement.classList.remove("dark");
   }
 
-  // 이벤트 모드(knu-npm.kimk-house.party / /knu-npm-2026)에서는 김케하 OAuth·GAPI·레이팅 초기화를 완전히 생략
+  // 이벤트 모드(knu-npm.kimk-house.party / /knu-npm-2026)에서는 정적 아카이브만 표시하며 김케하 OAuth·GAPI·레이팅 초기화를 완전히 생략
   if (isEventMode.value) {
     isProcessingOAuthRedirect.value = false;
     setEventLocale(eventLocale.value, false);
     document.title = KNU_NPM_EVENT_TITLE;
-    restoreEventScorerSessionFromLocal();
     return;
   }
 
@@ -3398,387 +3321,12 @@ const persistEventScorerSessionToLocal = () => {
   } catch {}
 };
 
-const clearEventScorerLocalSession = () => {
-  try {
-    localStorage.removeItem(EVENT_ACTIVE_SESSION_KEY);
-  } catch {}
-};
-
-const restoreEventScorerSessionFromLocal = () => {
-  try {
-    const raw = localStorage.getItem(EVENT_ACTIVE_SESSION_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (!parsed || !parsed.match || !Array.isArray(parsed.players) || parsed.players.length !== 4) return;
-    const match: ActiveEventMatch = {
-      ...parsed.match,
-      sandbox: Boolean(isEventSandbox.value),
-    };
-
-    option.startingScore = match.config.startingScore;
-    option.returnScore = match.config.returnScore;
-    option.rankUma = [...match.config.uma];
-    option.sekiOrder = match.config.tieBreak === 'seat';
-    option.roundMangan = match.config.roundMangan;
-    option.tobi = match.config.tobi;
-    option.riichiPayout = match.config.riichiPayout;
-    const savedEventPtDisplay = localStorage.getItem('knu_npm_2026_pt_display');
-    option.ratingDisplayMode =
-      savedEventPtDisplay === 'side' || savedEventPtDisplay === 'top' || savedEventPtDisplay === 'off'
-        ? savedEventPtDisplay
-        : 'top';
-
-    parsed.players.forEach((sp: any, idx: number) => {
-      const pid = match.seatPlayerIds?.[idx];
-      Object.assign(players[idx], {
-        ...sp,
-        name: pid !== undefined ? formatEventPlayerName(EVENT_PLAYER_MAP[pid] ?? pid, eventLocale.value, 'compact') : sp.name,
-        isCheat: Boolean(sp.isCheat),
-        beolbuCount: Number(sp.beolbuCount || 0),
-        effectScore: NaN,
-        gapScore: NaN,
-        deltaScore: 0,
-      });
-    });
-    Object.assign(panelInfo, parsed.panelInfo);
-    if (parsed.records) {
-      records.time.splice(0, records.time.length, ...(parsed.records.time || ['ㅤ']));
-      for (let i = 0; i < 4; i++) {
-        records.score[i].splice(0, records.score[i].length, ...(parsed.records.score?.[i] || [option.startingScore]));
-      }
-      records.riichi.splice(0, records.riichi.length, ...(parsed.records.riichi || [[false, false, false, false]]));
-      records.win.splice(0, records.win.length, ...(parsed.records.win || [[false, false, false, false]]));
-      records.lose.splice(0, records.lose.length, ...(parsed.records.lose || [[false, false, false, false]]));
-      records.tenpai = [...(parsed.records.tenpai || [[false, false, false, false]])];
-      records.cheat = [...(parsed.records.cheat || [[false, false, false, false]])];
-      records.beolbu = [...(parsed.records.beolbu || [[0, 0, 0, 0]])];
-      records.status = [...(parsed.records.status || ['initial'])];
-      records.riichiOrder = [...(parsed.records.riichiOrder || [[]])];
-      records.dealer = [...(parsed.records.dealer || [0])];
-    }
-    activeEventMatch.value = match;
-    activeEventTimer.value = normalizeRoundTimer(match.config?.roundTimer);
-    eventTimeUpAtHandCount.value =
-      typeof parsed.timeUpAtHandCount === 'number' ? parsed.timeUpAtHandCount : null;
-    eventTimeUpTimerId.value = Number(parsed.timeUpTimerId || 0);
-    riichiOrder.value = players
-      .map((p, idx) => (p.isRiichi ? idx : -1))
-      .filter((idx) => idx >= 0);
-    const wantsDashboardTab = Boolean(route.query.tab && route.query.view !== 'scorer');
-    if ((parsed.isScorerVisible || route.query.view === 'scorer') && !isEventLiveMonitor.value && !isSeatEditPreview.value && !wantsDashboardTab) {
-      isEventScorerVisible.value = true;
-      syncEventScorerUrlQuery(match.key, match.round);
-      if (records.time.length > 0 && records.time[records.time.length - 1] === '결과') {
-        showModal('result_sheet');
-      }
-      triggerToast(
-        eventLocale.value === 'ja'
-          ? `中断した対局を自動復元しました（${match.key} · ${panelInfo.wind}${panelInfo.round}局 ${panelInfo.renchan}本場）`
-          : eventLocale.value === 'ko'
-            ? `중단된 대국을 자동 복구했습니다 (${match.key} · ${panelInfo.wind}${panelInfo.round}국 ${panelInfo.renchan}본장)`
-            : `Auto-recovered interrupted game (${match.key} · ${panelInfo.wind}${panelInfo.round}, ${panelInfo.renchan}H)`
-      );
-      syncEventLiveCheckpoint(false);
-    }
-  } catch (e) {
-    console.warn('Failed to restore event scorer session:', e);
-  }
-};
-
-const clearEventLiveRetryTimer = () => {
-  if (eventLiveRetryTimer) {
-    clearTimeout(eventLiveRetryTimer);
-    eventLiveRetryTimer = null;
-  }
-};
-
-const scheduleEventLiveRetry = () => {
-  clearEventLiveRetryTimer();
-  if (!activeEventMatch.value || isEventSubmitted.value) return;
-  if (eventLiveRetryAttempt >= EVENT_LIVE_RETRY_DELAYS_MS.length) return;
-  const delay = EVENT_LIVE_RETRY_DELAYS_MS[eventLiveRetryAttempt];
-  eventLiveRetryAttempt += 1;
-  eventLiveRetryTimer = setTimeout(() => {
-    eventLiveRetryTimer = null;
-    if (activeEventMatch.value && !isEventSubmitted.value && eventLiveSyncDirty.value) {
-      syncEventLiveCheckpoint(false, true);
-    }
-  }, delay);
-};
-
-const syncEventLiveCheckpoint = async (showFeedback = false, isRetry = false) => {
-  const match = activeEventMatch.value;
-  if (!match) return;
-  if (!isRetry) {
-    eventLiveRetryAttempt = 0;
-    clearEventLiveRetryTimer();
-  }
-  eventLiveSyncDirty.value = true;
-  eventLiveSyncStatus.value = 'syncing';
-  if (showFeedback) isEventCloudSaving.value = true;
-  try {
-    await upsertLiveTableState(
-      {
-        round: match.round,
-        table: match.table,
-        seatPlayerIds: [...match.seatPlayerIds] as [number, number, number, number],
-        scores: [0, 1, 2, 3].map((i) => Number(players[i].displayScore)) as [number, number, number, number],
-        winds: [0, 1, 2, 3].map((i) => String(players[i].wind)) as [string, string, string, string],
-        riichiActive: [0, 1, 2, 3].map((i) => Boolean(players[i].isRiichi)) as [boolean, boolean, boolean, boolean],
-        chomboCounts: [...eventSeatChomboCounts.value] as [number, number, number, number],
-        wind: String(panelInfo.wind),
-        roundNum: Number(panelInfo.round),
-        renchan: Number(panelInfo.renchan),
-        riichiSticks: Number(panelInfo.riichi),
-        isFinished: Boolean(isGameFinished.value),
-        records: buildCurrentEventRoundsSnapshot(match.seatPlayerIds),
-      },
-      match.sandbox
-    );
-    eventLiveSyncDirty.value = false;
-    eventLiveRetryAttempt = 0;
-    clearEventLiveRetryTimer();
-    eventLiveSyncStatus.value = 'synced';
-    eventLiveLastSyncedAt.value = Date.now();
-    if (showFeedback) {
-      triggerToast(
-        eventLocale.value === 'ja'
-          ? `サーバーに途中保存しました（${match.key}）— 他端末から引き継ぎ可能`
-          : eventLocale.value === 'ko'
-            ? `서버 임시저장 완료 (${match.key}) — 다른 기기에서 이어하기 가능`
-            : `Backed up to server (${match.key}) — Ready to continue on any device!`
-      );
-    }
-  } catch (err: any) {
-    eventLiveSyncStatus.value = 'error';
-    if (showFeedback) {
-      triggerToast(err?.message || 'Cloud backup failed', 'error');
-    } else if (eventLiveRetryAttempt >= EVENT_LIVE_RETRY_DELAYS_MS.length) {
-      triggerToast(
-        eventLocale.value === 'ja'
-          ? `ライブ同期に失敗しました。ネットワーク確認後「サーバー保存」を押してください。`
-          : eventLocale.value === 'ko'
-            ? `라이브 서버 동기화 지연 중 — 네트워크 확인 후 메뉴에서 [서버 임시저장]을 눌러주세요.`
-            : `Live sync delayed — check network and tap Cloud Backup in menu.`,
-        'error'
-      );
-    }
-    scheduleEventLiveRetry();
-  } finally {
-    if (showFeedback) isEventCloudSaving.value = false;
-  }
-};
-
-// 다른 디바이스에서 서버 라이브 체크포인트로 이어서 기록하기
-const continueLiveEventScorer = (payload: {
-  liveGame: LiveTableState;
-  config: EventScoringConfig;
-  sandbox: boolean;
-  priorPoints: [number, number, number, number];
-}) => {
-  const { liveGame, config, sandbox, priorPoints } = payload;
-  option.startingScore = config.startingScore;
-  option.returnScore = config.returnScore;
-  option.rankUma = [...config.uma];
-  option.sekiOrder = config.tieBreak === 'seat';
-  option.roundMangan = config.roundMangan;
-  option.tobi = config.tobi;
-  option.riichiPayout = config.riichiPayout;
-  const savedEventPtDisplay = localStorage.getItem('knu_npm_2026_pt_display');
-  option.ratingDisplayMode =
-    savedEventPtDisplay === 'side' || savedEventPtDisplay === 'top' || savedEventPtDisplay === 'off'
-      ? savedEventPtDisplay
-      : 'top';
-
-  resetAll();
-  hideModal();
-
-  const seatIds = liveGame.seatPlayerIds;
-  seatIds.forEach((pid, idx) => {
-    const ep = EVENT_PLAYER_MAP[pid];
-    players[idx].name = formatEventPlayerName(ep ?? pid, eventLocale.value, 'compact');
-    players[idx].displayScore = Number(liveGame.scores[idx] ?? config.startingScore);
-    players[idx].wind = liveGame.winds?.[idx] || ['東', '南', '西', '北'][idx];
-    players[idx].isRiichi = Boolean(liveGame.riichiActive?.[idx]);
-    delete players[idx].rating;
-  });
-
-  panelInfo.wind = liveGame.wind || '東';
-  panelInfo.round = Number(liveGame.roundNum || 1);
-  panelInfo.renchan = Number(liveGame.renchan || 0);
-  panelInfo.riichi = Number(liveGame.riichiSticks || 0);
-
-  if (liveGame.records && Array.isArray(liveGame.records.time) && liveGame.records.time.length >= 1) {
-    const rec = liveGame.records;
-    records.time.splice(0, records.time.length, ...rec.time);
-    for (let i = 0; i < 4; i++) {
-      records.score[i].splice(0, records.score[i].length, ...(rec.score?.[i] || [players[i].displayScore]));
-    }
-    records.riichi.splice(0, records.riichi.length, ...(rec.riichi || [[false, false, false, false]]));
-    records.win.splice(0, records.win.length, ...(rec.win || [[false, false, false, false]]));
-    records.lose.splice(0, records.lose.length, ...(rec.lose || [[false, false, false, false]]));
-    records.tenpai = [...(rec.tenpai || [[false, false, false, false]])];
-    records.cheat = [...(rec.cheat || [[false, false, false, false]])];
-    records.beolbu = [...(rec.beolbu || [[0, 0, 0, 0]])];
-    records.status = [...(rec.status || ['initial'])];
-    records.riichiOrder = [...(rec.riichiOrder || [[]])];
-    records.dealer = [...(rec.dealer || [0])];
-  }
-
-  activeEventMatch.value = {
-    round: liveGame.round,
-    table: liveGame.table,
-    key: liveGame.key,
-    seatPlayerIds: [...seatIds] as [number, number, number, number],
-    sandbox,
-    config,
-    priorPoints: [...priorPoints] as [number, number, number, number],
-  };
-  activeEventTimer.value = normalizeRoundTimer(config.roundTimer);
-  eventTimeUpAtHandCount.value = null;
-  eventTimeUpTimerId.value = 0;
-  isEventSubmitted.value = false;
-  isEventScorerVisible.value = true;
-  riichiOrder.value = players
-    .map((p, idx) => (p.isRiichi ? idx : -1))
-    .filter((idx) => idx >= 0);
-  if (records.time.length > 0 && records.time[records.time.length - 1] === '결과') {
-    showModal('result_sheet');
-  }
-  persistEventScorerSessionToLocal();
-  syncEventScorerUrlQuery(liveGame.key, liveGame.round);
-  triggerToast(
-    eventLocale.value === 'ja'
-      ? `${liveGame.key}（${panelInfo.wind}${panelInfo.round}局 ${panelInfo.renchan}本場）を引き継ぎました`
-      : eventLocale.value === 'ko'
-        ? `${liveGame.key} (${panelInfo.wind}${panelInfo.round}국 ${panelInfo.renchan}본장) 이어하기 완료!`
-        : `Resumed ${liveGame.key} (${panelInfo.wind} ${panelInfo.round}, ${panelInfo.renchan} Honba)`
-  );
-};
-
-// 이벤트 모드 전용 점수판 실행 / 제출 / 복귀 핸들러
-const launchEventScorer = (payload: {
-  round: number;
-  table: number;
-  seatPlayerIds: [number, number, number, number];
-  config: EventScoringConfig;
-  sandbox: boolean;
-  priorPoints: [number, number, number, number];
-}) => {
-  const { round, table, seatPlayerIds, config, sandbox, priorPoints } = payload;
-  option.startingScore = config.startingScore;
-  option.returnScore = config.returnScore;
-  option.rankUma = [...config.uma];
-  option.sekiOrder = config.tieBreak === 'seat';
-  option.roundMangan = config.roundMangan;
-  option.tobi = config.tobi;
-  option.riichiPayout = config.riichiPayout;
-  const savedEventPtDisplay = localStorage.getItem('knu_npm_2026_pt_display');
-  option.ratingDisplayMode =
-    savedEventPtDisplay === 'side' || savedEventPtDisplay === 'top' || savedEventPtDisplay === 'off'
-      ? savedEventPtDisplay
-      : 'top';
-
-  seatPlayerIds.forEach((pid, idx) => {
-    const ep = EVENT_PLAYER_MAP[pid];
-    players[idx].name = formatEventPlayerName(ep ?? pid, eventLocale.value, 'compact');
-    delete players[idx].rating;
-  });
-
-  resetAll();
-  hideModal();
-  activeEventMatch.value = {
-    round,
-    table,
-    key: getMatchKey(round, table),
-    seatPlayerIds: [...seatPlayerIds] as [number, number, number, number],
-    sandbox,
-    config,
-    priorPoints: [...priorPoints] as [number, number, number, number],
-  };
-  activeEventTimer.value = normalizeRoundTimer(config.roundTimer);
-  eventTimeUpAtHandCount.value = null;
-  eventTimeUpTimerId.value = 0;
-  isEventSubmitted.value = false;
-  isEventScorerVisible.value = true;
-  persistEventScorerSessionToLocal();
-  syncEventLiveCheckpoint(false);
-  syncEventScorerUrlQuery(getMatchKey(round, table), round);
+const syncEventLiveCheckpoint = async (_showFeedback = false, _isRetry = false) => {
+  // KNU 이벤트 종료 후 정적 아카이브 모드로 전환되어 실시간 서버 동기화를 수행하지 않습니다.
 };
 
 const submitEventScorerResult = async () => {
-  const match = activeEventMatch.value;
-  if (!match || isEventSubmitting.value) return;
-  isEventSubmitting.value = true;
-  try {
-    // 공탁 배분 전 실제 보유 소점(rawScore)과 잔여 공탁봉(riichiSticks)을 분리 전송
-    // -> calculateTableScoring에서 공탁 배분 전 소점으로 순위/동점을 확정한 뒤 M리그 공식 분배(3인 동점 400/300/300 등배·기가 우선) 적용
-    const rawScores = players.map((p) => Number(p.displayScore));
-    const leftoverRiichiSticks = Math.max(0, Math.floor(Number(panelInfo.riichi) || 0));
-
-    // KNU-NPM 이벤트 촌보 패널티(-20pt × 횟수)를 누적 포인트 차감으로 전송
-    const chomboPenalties = eventSeatChomboPenalties.value;
-    const entries = match.seatPlayerIds.map((pid, idx) => ({
-      playerId: pid,
-      rawScore: rawScores[idx],
-      penalty: chomboPenalties[idx],
-      seatIndex: idx,
-    }));
-
-    const roundsSnapshot: CompactRoundRecords = {
-      seatPlayerIds: [...match.seatPlayerIds] as [number, number, number, number],
-      time: [...records.time],
-      score: records.score.map((arr) => [...arr]),
-      riichi: records.riichi.map((arr) => [...arr]),
-      win: records.win.map((arr) => [...arr]),
-      lose: records.lose.map((arr) => [...arr]),
-      tenpai: (records.tenpai || []).map((arr) => [...arr]),
-      cheat: (records.cheat || []).map((arr) => [...arr]),
-      beolbu: (records.beolbu || []).map((arr) => [...arr]),
-      status: [...(records.status || [])],
-      riichiOrder: (records.riichiOrder || []).map((arr) => [...arr]),
-      dealer: [...(records.dealer || [])],
-    };
-
-    await submitTableResult(
-      {
-        round: match.round,
-        table: match.table,
-        source: 'scorer',
-        entries,
-        riichiSticks: leftoverRiichiSticks,
-        rounds: roundsSnapshot,
-        submittedBy: 'Live Scorer',
-      },
-      match.sandbox
-    );
-
-    isEventSubmitted.value = true;
-    isGameSaved.value = true;
-    clearEventLiveRetryTimer();
-    eventLiveSyncDirty.value = false;
-    eventLiveSyncStatus.value = 'synced';
-    clearEventScorerLocalSession();
-    clearLiveTableState(match.round, match.table, match.sandbox).catch(() => {});
-    triggerToast(
-      eventLocale.value === 'ja'
-        ? `第${match.round}回戦 · ${match.table}番卓の結果を送信しました！`
-        : eventLocale.value === 'ko'
-          ? `R${match.round} · ${match.table}번탁 결과가 제출되었습니다!`
-          : `Submitted R${match.round} · Table ${match.table} to League!`
-    );
-  } catch (err: any) {
-    triggerToast(err?.message || 'Submission failed', 'error');
-  } finally {
-    isEventSubmitting.value = false;
-  }
-};
-
-const resumeEventScorer = () => {
-  if (!activeEventMatch.value) return;
-  isEventScorerVisible.value = true;
-  persistEventScorerSessionToLocal();
-  syncEventScorerUrlQuery(activeEventMatch.value.key, activeEventMatch.value.round);
+  // KNU 이벤트 종료 후 정적 아카이브 모드에서는 결과 제출을 비활성화합니다.
 };
 
 const updateEventSeatOrder = (
@@ -3836,65 +3384,8 @@ const updateEventSeatOrder = (
 
 const isSandboxQaMenuOpen = ref(false);
 
-const runSandboxScorerQa = async (action: 'orasu25k' | 'orasuRiichi2' | 'orasu3TieRiichi2' | 'timer10_0' | 'timer10_1' | 'reload' | 'openLive') => {
-  if (!isEventMode.value || !isEventSandbox.value || !activeEventMatch.value) return;
-  isSandboxQaMenuOpen.value = false;
-  if (action === 'orasu25k' || action === 'orasuRiichi2' || action === 'orasu3TieRiichi2') {
-    panelInfo.wind = '南';
-    panelInfo.round = 4;
-    panelInfo.renchan = 0;
-    panelInfo.riichi = action === 'orasu25k' ? 0 : 2;
-    const winds = ['南', '西', '北', '東']; // seat 3 is South 4 dealer
-    const scores =
-      action === 'orasu3TieRiichi2'
-        ? [25000, 25000, 25000, 23000]
-        : action === 'orasuRiichi2'
-          ? [26000, 25000, 24000, 23000]
-          : [25000, 25000, 25000, 25000];
-    players.forEach((p, idx) => {
-      p.wind = winds[idx];
-      p.displayScore = scores[idx];
-      p.isRiichi = false;
-    });
-    riichiOrder.value = [];
-    persistEventScorerSessionToLocal();
-    syncEventLiveCheckpoint(false);
-    triggerToast(
-      action === 'orasu3TieRiichi2'
-        ? '🧪 QA: 남4국 3인 공동 1위(25k×3 / 23k) + 공탁봉 2개 점프! (유국→전원 노텐으로 800/600/600 검증)'
-        : action === 'orasuRiichi2'
-          ? '🧪 QA: 남4국 + 공탁봉 2개 상태로 점프!'
-          : '🧪 QA: 남4국 전원 25,000 상태로 점프! (오야 노텐 종료 / 오야 텐파이 연장 테스트)'
-    );
-    return;
-  }
-  if (action === 'timer10_0' || action === 'timer10_1') {
-    const now = getSyncedNowMs(true);
-    const extraHands: 0 | 1 = action === 'timer10_1' ? 1 : 0;
-    const nextState = await updateSandboxQuickTimer({
-      round: activeEventMatch.value.round,
-      durationMinutes: 50,
-      extraHands,
-      status: 'running',
-      endsAt: now + 10_000,
-      pausedRemainingMs: null,
-      updatedAt: now,
-    });
-    activeEventTimer.value = normalizeRoundTimer(nextState.config.roundTimer);
-    lastAnnouncedTimerStartId = activeEventTimer.value.updatedAt;
-    eventTimeUpAtHandCount.value = null;
-    eventTimeUpTimerId.value = 0;
-    triggerToast(`🧪 QA: 10초 뒤 종료되는 50+${extraHands} 타이머 시작!`);
-    return;
-  }
-  if (action === 'reload') {
-    persistEventScorerSessionToLocal();
-    window.location.reload();
-    return;
-  }
-  if (action === 'openLive') {
-    window.open('/test/live', '_blank');
-  }
+const runSandboxScorerQa = async (_action: 'orasu25k' | 'orasuRiichi2' | 'orasu3TieRiichi2' | 'timer10_0' | 'timer10_1' | 'reload' | 'openLive') => {
+  // KNU 이벤트 종료 후 정적 아카이브 모드에서는 샌드박스 QA 기능을 비활성화합니다.
 };
 
 const handleBackToEventDashboard = async () => {
@@ -5733,22 +5224,10 @@ const restoreAutoBackupToBoard = async (backup: AutoGameBackupEntry) => {
     <div class="oauth-redirect-spinner"></div>
     <p class="oauth-redirect-text">구글 계정 인증 처리 중...</p>
   </div>
-  <SeatEditPreviewView v-else-if="isSeatEditPreview" />
-  <EventLiveMonitorView
-    v-else-if="isEventMode && isEventLiveMonitor && !isEventScorerVisible"
-    :is-sandbox="isEventSandbox"
-    :event-locale="eventLocale"
-    @change-locale="setEventLocale"
-  />
   <KnuNpmEventView
-    v-else-if="isEventMode && !isEventScorerVisible"
-    :is-sandbox="isEventSandbox"
+    v-else-if="isEventMode"
     :event-locale="eventLocale"
-    :active-scorer-key="activeEventMatch && activeEventMatch.sandbox === isEventSandbox ? activeEventMatch.key : null"
     @change-locale="setEventLocale"
-    @launch-scorer="launchEventScorer"
-    @continue-live-scorer="continueLiveEventScorer"
-    @resume-scorer="resumeEventScorer"
   />
   <StatsDashboardView 
     v-else-if="isStatsRoute" 

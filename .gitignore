@@ -38,3 +38,6 @@ cloudflare-worker/
 scripts/
 .worker-backups/
 .wrangler/
+
+# Local data exports
+exports/

@@ -25,100 +25,40 @@ import {
   getRoundMatches,
   matchesEventPlayerQuery,
   shouldShowNameParentheses,
-  type EventMatchSlot,
-  type EventScoringConfig,
   type TeamId,
 } from '@/data/knuNpm2026';
 import {
-  buildCustomSandboxLiveSnapshot,
   buildEventCsv,
   computeEventMvpCandidates,
   computeLeagueStandings,
-  computeRoundTimerDisplay,
   formatDualMetric,
   formatSignedPoint,
   normalizeConfig,
-  runEventQaSelfTest,
   type EventStatePayload,
-  type LiveStatePayload,
   type LiveTableState,
   type PlayerStanding,
-  type QaSelfTestReport,
   type StoredTableResult,
-  type TableScoreEntryInput,
 } from '@/utils/knuNpmScoring';
 import {
   EVENT_LOCALES,
   createEventTranslator,
   type EventLocale,
 } from '@/locales/knuNpmEvent';
-import {
-  clearStaffPin,
-  deleteTableResult,
-  fetchEventState,
-  fetchEventStateIfChanged,
-  fetchLiveState,
-  fetchLiveStateIfChanged,
-  getSavedStaffPin,
-  getSyncedNowMs,
-  resetSandboxData,
-  rollbackAuditEntry,
-  saveStaffPin,
-  seedSandboxData,
-  seedSandboxEdgeCases,
-  seedSandboxLiveGames,
-  submitTableResult,
-  subscribeEventStateUpdates,
-  subscribeLiveStateUpdates,
-  updateEventConfig,
-  updateSandboxQuickTimer,
-  upsertLiveTableState,
-  verifyStaffPin,
-} from '@/services/knuNpmEventService';
-import { getKnuNpmBasePath, getKnuNpmLiveMonitorPath } from '@/utils/eventMode';
-import EventSeatPickerModal from '@/components/event/EventSeatPickerModal.vue';
-import EventScoreModal from '@/components/event/EventScoreModal.vue';
+import { loadStaticEventState } from '@/services/knuNpmEventService';
 import EventPlayerModal from '@/components/event/EventPlayerModal.vue';
 import EventMatchDetailModal from '@/components/event/EventMatchDetailModal.vue';
-import EventStaffModal from '@/components/event/EventStaffModal.vue';
 import EventGameLogsTab from '@/components/event/EventGameLogsTab.vue';
 import EventMvpTab from '@/components/event/EventMvpTab.vue';
 
 ChartJS.register(Title, Tooltip, Legend, LineElement, LinearScale, PointElement, CategoryScale);
 
 interface Props {
-  isSandbox?: boolean;
   eventLocale: EventLocale;
-  activeScorerKey?: string | null;
 }
-const props = withDefaults(defineProps<Props>(), {
-  isSandbox: false,
-  activeScorerKey: null,
-});
+const props = defineProps<Props>();
 
 const emit = defineEmits<{
   (e: 'change-locale', loc: EventLocale): void;
-  (
-    e: 'launch-scorer',
-    payload: {
-      round: number;
-      table: number;
-      seatPlayerIds: [number, number, number, number];
-      config: EventScoringConfig;
-      sandbox: boolean;
-      priorPoints: [number, number, number, number];
-    }
-  ): void;
-  (
-    e: 'continue-live-scorer',
-    payload: {
-      liveGame: LiveTableState;
-      config: EventScoringConfig;
-      sandbox: boolean;
-      priorPoints: [number, number, number, number];
-    }
-  ): void;
-  (e: 'resume-scorer'): void;
 }>();
 
 const router = useRouter();
@@ -200,10 +140,8 @@ const DETAILED_STAT_ASC_DEFAULT = new Set<DetailedStatsSortKey>([
 const statsSortKey = ref<DetailedStatsSortKey>('winRate');
 const statsSortAsc = ref<boolean>(false);
 
-// State
+// State (Static Archive)
 const isLoading = ref(false);
-const isSyncing = ref(false);
-const isBusy = ref(false);
 const loadError = ref('');
 const toastMsg = ref('');
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -215,23 +153,9 @@ const state = ref<EventStatePayload>({
   auditLog: [],
 });
 
-const liveState = ref<LiveStatePayload>({
-  updatedAt: 0,
-  liveGames: {},
-});
-
-// Staff Auth
-const isStaff = ref(false);
-const isStaffModalOpen = ref(false);
+const emptyLiveGames: Record<string, LiveTableState> = {};
 
 // Modals
-const seatPickerSlot = ref<EventMatchSlot | null>(null);
-const scoreModalSlot = ref<EventMatchSlot | null>(null);
-const scoreModalPreset = ref<{
-  scores: [number, number, number, number];
-  riichiSticks: number;
-  note?: string;
-} | null>(null);
 const selectedPlayerId = ref<number | null>(null);
 const matchLogKey = ref<string | null>(null);
 
@@ -259,32 +183,6 @@ const showToast = (msg: string) => {
   }, 3000);
 };
 
-const lastCheckedAt = ref<number>(0);
-const timerNowTick = ref<number>(Date.now());
-let timerTickHandle: ReturnType<typeof setInterval> | null = null;
-
-const dashboardTimerDisplay = computed(() => {
-  void timerNowTick.value;
-  const tmr = state.value.config.roundTimer;
-  if (!tmr || tmr.status === 'idle') return null;
-  return computeRoundTimerDisplay(tmr, getSyncedNowMs(props.isSandbox));
-});
-
-const handleStartSandboxTimer = async (durationMinutes: number) => {
-  if (!props.isSandbox) return;
-  const now = getSyncedNowMs(true);
-  state.value = await updateSandboxQuickTimer({
-    round: selectedRound.value,
-    durationMinutes,
-    extraHands: state.value.config.roundTimer?.extraHands ?? 0,
-    status: 'running',
-    endsAt: now + durationMinutes * 60_000,
-    pausedRemainingMs: null,
-    updatedAt: now,
-  });
-  showToast(`⏱ R${selectedRound.value} 타이머 시작 (${durationMinutes}+${state.value.config.roundTimer.extraHands}) — 전 기기 동기화됨!`);
-};
-
 // URL query parameter synchronization (tab, round, view, player, match)
 const isApplyingRouteQuery = ref(false);
 
@@ -310,7 +208,7 @@ const applyQueryToDashboard = () => {
       selectedPlayerId.value = null;
     }
     const qMatch = String(route.query.match || '').trim();
-    if (qMatch && qView !== 'scorer' && state.value.results[qMatch]) {
+    if (qMatch && state.value.results[qMatch]) {
       matchLogKey.value = qMatch;
     }
   } finally {
@@ -320,7 +218,6 @@ const applyQueryToDashboard = () => {
 
 const syncDashboardUrlQuery = () => {
   if (isApplyingRouteQuery.value) return;
-  if (route.query.view === 'scorer') return;
   const nextQuery: Record<string, string> = {};
   for (const [k, v] of Object.entries(route.query)) {
     if (typeof v === 'string' && v && !['tab', 'round', 'view', 'player', 'match', 'lang'].includes(k)) {
@@ -358,160 +255,31 @@ watch([activeTab, selectedRound, scheduleViewMode, selectedPlayerId, matchLogKey
 watch(
   () => route.query,
   () => {
-    if (route.query.view !== 'scorer') {
-      applyQueryToDashboard();
-    }
+    applyQueryToDashboard();
   }
 );
 
-const lastCheckedText = computed(() => {
-  const ts = lastCheckedAt.value || state.value.updatedAt;
-  if (!ts) return '';
-  try {
-    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  } catch {
-    return '';
-  }
-});
-
-const loadState = async (silent = false, force = false) => {
-  if (!silent) isLoading.value = true;
-  else isSyncing.value = true;
+const loadState = async () => {
+  isLoading.value = true;
   loadError.value = '';
   try {
-    if (silent && !force) {
-      const shouldPollLive = props.isSandbox || activeTab.value === 'schedule';
-      const [res, liveRes] = await Promise.all([
-        fetchEventStateIfChanged(props.isSandbox, state.value.updatedAt),
-        shouldPollLive
-          ? fetchLiveStateIfChanged(props.isSandbox, liveState.value.updatedAt).catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      lastCheckedAt.value = Date.now();
-      if (!res.unchanged) {
-        state.value = res.state;
-      }
-      if (liveRes && !liveRes.unchanged) {
-        liveState.value = liveRes.liveState;
-      }
-    } else {
-      const [next, nextLive] = await Promise.all([
-        fetchEventState(props.isSandbox, force),
-        fetchLiveState(props.isSandbox, force).catch(() => ({ updatedAt: 0, liveGames: {} })),
-      ]);
-      state.value = next;
-      liveState.value = nextLive;
-      lastCheckedAt.value = Date.now();
-    }
+    state.value = await loadStaticEventState();
   } catch (err: any) {
-    if (!silent) {
-      loadError.value = err?.message || 'Failed to sync league data.';
-    }
+    loadError.value = err?.message || 'Failed to load archived league data.';
   } finally {
     isLoading.value = false;
-    isSyncing.value = false;
   }
-};
-
-let pollTimer: ReturnType<typeof setInterval> | null = null;
-let unsubscribeBroadcast: (() => void) | null = null;
-let unsubscribeLiveBroadcast: (() => void) | null = null;
-let lastWakeSyncAt = 0;
-
-const handleVisibilityOrFocus = () => {
-  if (typeof document !== 'undefined' && document.hidden) return;
-  const now = Date.now();
-  if (now - lastWakeSyncAt < 5000) return;
-  lastWakeSyncAt = now;
-  loadState(true, false);
 };
 
 onMounted(async () => {
-  const savedPin = getSavedStaffPin();
-  if (savedPin) {
-    isStaff.value = await verifyStaffPin(savedPin, props.isSandbox).catch(() => false);
-    if (!isStaff.value) clearStaffPin();
-  }
-  await loadState(false, false);
-
-  // Check initial tab / round / player / scorer deep-link from query
+  await loadState();
   applyQueryToDashboard();
-  if (!props.activeScorerKey && route.query.view === 'scorer' && typeof route.query.match === 'string') {
-    const targetKey = route.query.match.trim().toUpperCase();
-    const slot = EVENT_MATCH_MAP[targetKey];
-    if (slot) {
-      activeTab.value = 'schedule';
-      selectedRound.value = slot.round;
-      if (liveState.value.liveGames?.[slot.key]) {
-        handleContinueLiveTable(slot);
-      } else if (!isSlotLocked(slot)) {
-        openSeatPicker(slot);
-      }
-    }
-  } else {
-    syncDashboardUrlQuery();
-  }
-
-  timerTickHandle = setInterval(() => {
-    if (state.value.config.roundTimer?.status !== 'idle') {
-      timerNowTick.value = Date.now();
-    }
-  }, 1000);
-
-  // 동일 기기/브라우저 내 다른 탭·점수판 제출 시 0ms 즉시 반영
-  unsubscribeBroadcast = subscribeEventStateUpdates(({ state: incoming, sandbox }) => {
-    if (Boolean(sandbox) !== Boolean(props.isSandbox)) return;
-    if (Number(incoming.updatedAt || 0) >= Number(state.value.updatedAt || 0)) {
-      state.value = incoming;
-      lastCheckedAt.value = Date.now();
-    }
-  });
-
-  unsubscribeLiveBroadcast = subscribeLiveStateUpdates(({ liveState: incoming, sandbox }) => {
-    if (Boolean(sandbox) !== Boolean(props.isSandbox)) return;
-    if (Number(incoming.updatedAt || 0) >= Number(liveState.value.updatedAt || 0)) {
-      liveState.value = incoming;
-      lastCheckedAt.value = Date.now();
-    }
-  });
-
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
-  }
-  if (typeof window !== 'undefined') {
-    window.addEventListener('focus', handleVisibilityOrFocus);
-  }
-
-  // 초경량 조건부 폴링(?since=updatedAt — 변경 없을 시 ~60B 응답, Edge Cache 우선으로 무료 티어 한도 절감)
-  pollTimer = setInterval(() => {
-    if (!document.hidden && !isSyncing.value && !isBusy.value) {
-      loadState(true, false);
-    }
-  }, props.isSandbox ? 6000 : 25000);
+  syncDashboardUrlQuery();
 });
 
 onUnmounted(() => {
-  if (pollTimer) clearInterval(pollTimer);
-  if (timerTickHandle) clearInterval(timerTickHandle);
   if (toastTimer) clearTimeout(toastTimer);
-  if (unsubscribeBroadcast) unsubscribeBroadcast();
-  if (unsubscribeLiveBroadcast) unsubscribeLiveBroadcast();
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-  }
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('focus', handleVisibilityOrFocus);
-  }
 });
-
-watch(
-  () => props.isSandbox,
-  async () => {
-    const savedPin = getSavedStaffPin();
-    isStaff.value = savedPin ? await verifyStaffPin(savedPin, props.isSandbox).catch(() => false) : false;
-    await loadState(false);
-  }
-);
 
 // Standings calculation
 const standings = computed(() => computeLeagueStandings(state.value.results, state.value.config));
@@ -731,224 +499,6 @@ const teamChartOptions = computed<ChartOptions<'line'>>(() => ({
 // Schedule Helpers
 const currentRoundMatches = computed(() => getRoundMatches(selectedRound.value));
 
-const isSlotLocked = (slot: EventMatchSlot): boolean => {
-  if (isStaff.value) return false;
-  if (!state.value.config.allowParticipantInput) return true;
-  if (state.value.config.lockedRounds.includes(slot.round)) return true;
-  if (state.value.config.lockedTables.includes(slot.key)) return true;
-  return false;
-};
-
-const isRoundLockedByConfig = (round: number) => state.value.config.lockedRounds.includes(round);
-
-const handleQuickToggleRoundLock = async (round: number) => {
-  if (!isStaff.value) return;
-  isBusy.value = true;
-  try {
-    const curLocked = new Set(state.value.config.lockedRounds);
-    const willLock = !curLocked.has(round);
-    if (willLock) curLocked.add(round);
-    else curLocked.delete(round);
-    state.value = await updateEventConfig(
-      { lockedRounds: Array.from(curLocked).sort((a, b) => a - b) },
-      props.isSandbox
-    );
-    showToast(tr(willLock ? 'roundLockedToast' : 'roundUnlockedToast', { n: round }));
-  } catch (err: any) {
-    showToast(err?.message || 'Error');
-  } finally {
-    isBusy.value = false;
-  }
-};
-
-// Actions
-const openSeatPicker = (slot: EventMatchSlot) => {
-  if (isSlotLocked(slot)) {
-    showToast(tr('inputLockedNotice'));
-    return;
-  }
-  seatPickerSlot.value = slot;
-};
-
-const openScoreModal = (
-  slot: EventMatchSlot,
-  preset: { scores: [number, number, number, number]; riichiSticks: number; note?: string } | null = null
-) => {
-  if (isSlotLocked(slot)) {
-    showToast(tr('inputLockedNotice'));
-    return;
-  }
-  scoreModalPreset.value = preset;
-  scoreModalSlot.value = slot;
-};
-
-const handleLaunchScorer = (seatPlayerIds: [number, number, number, number]) => {
-  if (!seatPickerSlot.value) return;
-  const { round, table, key } = seatPickerSlot.value;
-  seatPickerSlot.value = null;
-
-  // 현재 매치(key) 이전까지의 각 선수 누적 포인트 계산 (재기록 시 중복 합산 방지)
-  const existingMatch = standings.value.calculatedMatches[key];
-  const priorPoints = seatPlayerIds.map((pid) => {
-    const ps = standings.value.players.find((p) => p.player.id === pid);
-    const curTotal = ps ? ps.totalPoints : 0;
-    const prevEntry = existingMatch?.entries.find((e) => e.playerId === pid);
-    return prevEntry ? Number((curTotal - prevEntry.finalPoint).toFixed(1)) : curTotal;
-  }) as [number, number, number, number];
-
-  emit('launch-scorer', {
-    round,
-    table,
-    seatPlayerIds,
-    config: state.value.config,
-    sandbox: props.isSandbox,
-    priorPoints,
-  });
-};
-
-const handleContinueLiveTable = (slot: EventMatchSlot) => {
-  if (isSlotLocked(slot)) {
-    showToast(tr('inputLockedNotice'));
-    return;
-  }
-  const liveGame = liveState.value.liveGames?.[slot.key];
-  if (!liveGame) return;
-  const existingMatch = standings.value.calculatedMatches[slot.key];
-  const priorPoints = liveGame.seatPlayerIds.map((pid) => {
-    const ps = standings.value.players.find((p) => p.player.id === pid);
-    const curTotal = ps ? ps.totalPoints : 0;
-    const prevEntry = existingMatch?.entries.find((e) => e.playerId === pid);
-    return prevEntry ? Number((curTotal - prevEntry.finalPoint).toFixed(1)) : curTotal;
-  }) as [number, number, number, number];
-
-  emit('continue-live-scorer', {
-    liveGame,
-    config: state.value.config,
-    sandbox: props.isSandbox,
-    priorPoints,
-  });
-};
-
-const openLiveMonitor = () => {
-  router.push({ path: getKnuNpmLiveMonitorPath(props.isSandbox), query: { lang: props.eventLocale } });
-};
-
-const handleSimulateSandboxLive = async () => {
-  if (!props.isSandbox) return;
-  liveState.value = await seedSandboxLiveGames(selectedRound.value);
-  showToast(`Simulated 6 live tables for Round ${selectedRound.value}!`);
-};
-
-const handleManualSubmit = async (payload: {
-  entries: TableScoreEntryInput[];
-  riichiSticks: number;
-  submittedBy: string;
-  note: string;
-  allowScoreSumMismatch: boolean;
-}) => {
-  if (!scoreModalSlot.value) return;
-  isBusy.value = true;
-  try {
-    const { round, table } = scoreModalSlot.value;
-    state.value = await submitTableResult(
-      {
-        round,
-        table,
-        source: 'manual',
-        entries: payload.entries,
-        riichiSticks: payload.riichiSticks,
-        rounds: null,
-        submittedBy: payload.submittedBy,
-        note: payload.note,
-        allowScoreSumMismatch: payload.allowScoreSumMismatch,
-      },
-      props.isSandbox
-    );
-    scoreModalSlot.value = null;
-    scoreModalPreset.value = null;
-    showToast(tr('scoreSavedToast', { r: round, t: table }));
-  } catch (err: any) {
-    showToast(err?.message || 'Save failed');
-  } finally {
-    isBusy.value = false;
-  }
-};
-
-const handleDeleteResult = async () => {
-  if (!scoreModalSlot.value) return;
-  isBusy.value = true;
-  try {
-    const { round, table } = scoreModalSlot.value;
-    state.value = await deleteTableResult(round, table, props.isSandbox);
-    scoreModalSlot.value = null;
-    scoreModalPreset.value = null;
-    showToast(tr('scoreDeletedToast', { r: round, t: table }));
-  } catch (err: any) {
-    showToast(err?.message || 'Delete failed');
-  } finally {
-    isBusy.value = false;
-  }
-};
-
-// Staff Handlers
-const handleStaffLogin = async (pin: string) => {
-  isBusy.value = true;
-  try {
-    const ok = await verifyStaffPin(pin, props.isSandbox);
-    if (ok) {
-      saveStaffPin(pin);
-      isStaff.value = true;
-    } else {
-      showToast(tr('staffPinError'));
-    }
-  } finally {
-    isBusy.value = false;
-  }
-};
-
-const handleStaffLogout = () => {
-  clearStaffPin();
-  isStaff.value = false;
-};
-
-const handleSaveConfig = async (patch: Partial<EventScoringConfig> & { newStaffPin?: string }) => {
-  isBusy.value = true;
-  try {
-    state.value = await updateEventConfig(patch, props.isSandbox);
-    if (patch.newStaffPin) {
-      showToast(tr('staffPinUpdated'));
-    } else if (patch.roundTimer) {
-      const t = state.value.config.roundTimer;
-      const statusLabel =
-        t.status === 'running'
-          ? tr('timerStatusRunning')
-          : t.status === 'paused'
-            ? tr('timerStatusPaused')
-            : tr('timerStatusIdle');
-      showToast(`⏱ R${t.round} (${t.durationMinutes}+${t.extraHands}) · ${statusLabel}`);
-    } else {
-      showToast(tr('staffConfigSaved'));
-    }
-  } catch (err: any) {
-    showToast(err?.message || 'Update failed');
-  } finally {
-    isBusy.value = false;
-  }
-};
-
-const handleRollback = async (auditId: string) => {
-  isBusy.value = true;
-  try {
-    const entry = state.value.auditLog.find((a) => a.id === auditId);
-    state.value = await rollbackAuditEntry(auditId, props.isSandbox);
-    showToast(tr('staffRollbackDone', { key: entry?.key || '' }));
-  } catch (err: any) {
-    showToast(err?.message || 'Rollback failed');
-  } finally {
-    isBusy.value = false;
-  }
-};
-
 const downloadFile = (content: string, filename: string, mime: string) => {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -963,13 +513,7 @@ const downloadFile = (content: string, filename: string, mime: string) => {
 
 const handleExportCsv = () => {
   const csv = buildEventCsv(state.value.results, standings.value);
-  const tag = props.isSandbox ? 'sandbox' : '20261128';
-  downloadFile(csv, `knu-npm-2026-${tag}.csv`, 'text/csv;charset=utf-8;');
-};
-
-const handleExportJson = () => {
-  const tag = props.isSandbox ? 'sandbox' : '20261128';
-  downloadFile(JSON.stringify(state.value, null, 2), `knu-npm-2026-${tag}.json`, 'application/json');
+  downloadFile(csv, 'knu-npm-2026-final.csv', 'text/csv;charset=utf-8;');
 };
 
 const copyEventLink = () => {
@@ -977,164 +521,6 @@ const copyEventLink = () => {
   const u = new URL(window.location.href);
   u.searchParams.set('lang', props.eventLocale);
   navigator.clipboard.writeText(u.toString()).then(() => showToast(tr('linkCopied')));
-};
-
-// Sandbox Helpers
-const qaReport = ref<QaSelfTestReport | null>(null);
-
-const handleSeedSandbox = async (rounds: number) => {
-  if (!props.isSandbox) return;
-  isBusy.value = true;
-  try {
-    state.value = await seedSandboxData(rounds);
-    showToast(`Seeded R1–R${rounds} (${rounds * 7} games: ${rounds * 6} Scorer + ${rounds} JP-C)`);
-  } finally {
-    isBusy.value = false;
-  }
-};
-
-const handleSeedEdgeCases = async () => {
-  if (!props.isSandbox) return;
-  isBusy.value = true;
-  try {
-    state.value = await seedSandboxEdgeCases();
-    showToast('Seeded 4 edge cases: 2-way tie, 4-way 25k tie, negative+chombo, JP-C!');
-  } finally {
-    isBusy.value = false;
-  }
-};
-
-const handleResetSandbox = async () => {
-  if (!props.isSandbox) return;
-  isBusy.value = true;
-  try {
-    state.value = await resetSandboxData();
-    liveState.value = { updatedAt: Date.now(), liveGames: {} };
-    qaReport.value = null;
-    showToast('Sandbox reset to 0 / 42 games.');
-  } finally {
-    isBusy.value = false;
-  }
-};
-
-const handleSandboxAutoStaffLogin = async () => {
-  if (!props.isSandbox) return;
-  const ok = await verifyStaffPin('20261128', true);
-  if (ok) {
-    saveStaffPin('20261128');
-    isStaff.value = true;
-    showToast('🔓 Sandbox Staff Mode unlocked! (PIN 20261128)');
-  }
-};
-
-const handleRunQaSelfTest = () => {
-  if (!props.isSandbox) return;
-  qaReport.value = runEventQaSelfTest(state.value);
-  showToast(
-    qaReport.value.failed === 0
-      ? `✅ QA Self-Test: ${qaReport.value.passed}/${qaReport.value.checks.length} PASSED`
-      : `⚠️ QA Self-Test: ${qaReport.value.failed} FAILED`
-  );
-};
-
-const launchSandboxScenario = async (scenario: 'orasu25k' | 'timer500' | 'timer501' | 'handoff') => {
-  if (!props.isSandbox) return;
-  const r = selectedRound.value;
-  if (scenario === 'orasu25k') {
-    const snap = buildCustomSandboxLiveSnapshot(
-      r,
-      2,
-      {
-        wind: '南',
-        roundNum: 4,
-        renchan: 0,
-        riichiSticks: 2,
-        scores: [25000, 25000, 25000, 23000],
-      },
-      state.value.config
-    );
-    if (!snap) return;
-    liveState.value = await upsertLiveTableState(snap, true);
-    const slot = EVENT_MATCH_MAP[snap.key];
-    if (slot) handleContinueLiveTable(slot);
-    return;
-  }
-  if (scenario === 'timer500' || scenario === 'timer501') {
-    const now = getSyncedNowMs(true);
-    const extraHands: 0 | 1 = scenario === 'timer501' ? 1 : 0;
-    state.value = await updateSandboxQuickTimer({
-      round: r,
-      durationMinutes: 50,
-      extraHands,
-      status: 'running',
-      endsAt: now + 10_000, // 10 seconds left so user can watch expiry immediately!
-      pausedRemainingMs: null,
-      updatedAt: now,
-    });
-    const tableNum = scenario === 'timer501' ? 5 : 3;
-    const snap = buildCustomSandboxLiveSnapshot(
-      r,
-      tableNum,
-      {
-        wind: '東',
-        roundNum: 3,
-        renchan: 0,
-        riichiSticks: 0,
-        scores: [29000, 26000, 24000, 21000],
-      },
-      state.value.config
-    );
-    if (!snap) return;
-    liveState.value = await upsertLiveTableState(snap, true);
-    const slot = EVENT_MATCH_MAP[snap.key];
-    if (slot) handleContinueLiveTable(slot);
-    return;
-  }
-  if (scenario === 'handoff') {
-    const snap = buildCustomSandboxLiveSnapshot(
-      r,
-      6,
-      {
-        wind: '南',
-        roundNum: 2,
-        renchan: 1,
-        riichiSticks: 1,
-        scores: [33200, 26800, 22000, 17000],
-        riichiActive: [false, true, false, false],
-        chomboCounts: [0, 0, 1, 0],
-      },
-      state.value.config
-    );
-    if (!snap) return;
-    liveState.value = await upsertLiveTableState(snap, true);
-    activeTab.value = 'schedule';
-    showToast(`Seeded live handoff checkpoint on ${snap.key} (South 2, 1 Riichi, 1 Chombo) — click "Continue Here"!`);
-  }
-};
-
-const switchSandboxRoute = (toSandbox: boolean) => {
-  const dest = getKnuNpmBasePath(toSandbox) || '/';
-  router.push({ path: dest, query: { lang: props.eventLocale } });
-};
-
-const quickTestScorerR1T1 = () => {
-  const slot = EVENT_MATCH_MAP['R1-T1'];
-  if (slot) openSeatPicker(slot);
-};
-
-const quickTestJpCR1T4 = () => {
-  const slot = EVENT_MATCH_MAP['R1-T4'];
-  if (slot) openScoreModal(slot, null);
-};
-
-const quickTestJpC3WayTieRiichi2 = () => {
-  const slot = EVENT_MATCH_MAP['R1-T4'];
-  if (!slot) return;
-  openScoreModal(slot, {
-    scores: [25000, 25000, 25000, 23000],
-    riichiSticks: 2,
-    note: 'QA: 3인 공동 1위 + 공탁 2개 (800/600/600 → +12.6/+12.2/+12.2/-37.0)',
-  });
 };
 
 const formatOka = computed(() => {
@@ -1152,82 +538,12 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
       <div v-if="toastMsg" class="ev-toast">{{ toastMsg }}</div>
     </Transition>
 
-    <!-- Test Sandbox Banner -->
-    <div v-if="isSandbox" class="sandbox-banner">
-      <div class="sb-top">
-        <div class="sb-title-wrap">
-          <span class="sb-pill">🧪 {{ tr('sandboxBadge') }}</span>
-          <strong>{{ tr('sandboxTitle') }}</strong>
-        </div>
-        <button type="button" class="sb-btn-live" @click="switchSandboxRoute(false)">
-          ↗ {{ tr('sandboxGoLive') }}
-        </button>
-      </div>
-      <p class="sb-desc">{{ tr('sandboxDesc') }}</p>
-      <div class="sb-groups">
-        <div class="sb-group">
-          <span class="sb-group-lbl">📊 Seed</span>
-          <div class="sb-actions">
-            <button type="button" class="sb-btn" @click="handleSeedSandbox(1)">⚡ {{ tr('sandboxSeed1R') }}</button>
-            <button type="button" class="sb-btn" @click="handleSeedSandbox(3)">⚡ {{ tr('sandboxSeed3R') }}</button>
-            <button type="button" class="sb-btn" @click="handleSeedSandbox(6)">⚡ {{ tr('sandboxSeedAll') }}</button>
-            <button type="button" class="sb-btn" @click="handleSeedEdgeCases">⚖️ 동점·촌보·음수 엣지 시드</button>
-            <button type="button" class="sb-btn danger" @click="handleResetSandbox">🗑 {{ tr('sandboxReset') }}</button>
-          </div>
-        </div>
-        <div class="sb-group">
-          <span class="sb-group-lbl">🀄 Scenario</span>
-          <div class="sb-actions">
-            <button type="button" class="sb-btn accent" @click="quickTestScorerR1T1">🀄 {{ tr('sandboxTestScorer') }}</button>
-            <button type="button" class="sb-btn accent" @click="launchSandboxScenario('orasu25k')">🔥 오라스(남4국) 직행</button>
-            <button type="button" class="sb-btn accent" @click="launchSandboxScenario('timer500')">⏰ 50+0 (10초 테스트)</button>
-            <button type="button" class="sb-btn accent" @click="launchSandboxScenario('timer501')">⏰ 50+1 (10초 테스트)</button>
-            <button type="button" class="sb-btn" @click="launchSandboxScenario('handoff')">💥 이어하기·촌보 시드</button>
-            <button type="button" class="sb-btn accent" @click="quickTestJpCR1T4">📝 {{ tr('sandboxTestJpC') }}</button>
-            <button type="button" class="sb-btn accent" @click="quickTestJpC3WayTieRiichi2">⚖️ 3인동점+공탁2 (JP-C 테스트)</button>
-          </div>
-        </div>
-        <div class="sb-group">
-          <span class="sb-group-lbl">📺 Live &amp; QA</span>
-          <div class="sb-actions">
-            <button type="button" class="sb-btn" @click="handleSimulateSandboxLive">📡 {{ tr('sandboxSimLive') }}</button>
-            <button type="button" class="sb-btn accent" @click="openLiveMonitor">📺 {{ tr('sandboxOpenMonitor') }}</button>
-            <button type="button" class="sb-btn" @click="handleStartSandboxTimer(50)">⏱ {{ tr('sandboxStartTimerBtn') }}</button>
-            <button type="button" class="sb-btn" @click="handleStartSandboxTimer(1)">⏱ {{ tr('sandboxStartShortTimerBtn') }}</button>
-            <button v-if="!isStaff" type="button" class="sb-btn" @click="handleSandboxAutoStaffLogin">🔓 스태프 원클릭 인증</button>
-            <button type="button" class="sb-btn qa-btn" @click="handleRunQaSelfTest">🤖 자동 규칙 자가진단</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Automated QA Self-Test Report -->
-      <div v-if="qaReport" class="qa-report-box">
-        <div class="qa-report-head">
-          <strong>
-            {{ qaReport.failed === 0 ? '✅ ALL CHECKS PASSED' : '⚠️ SOME CHECKS FAILED' }}
-            ({{ qaReport.passed }} / {{ qaReport.checks.length }})
-          </strong>
-          <button type="button" class="qa-close-btn" @click="qaReport = null">✕</button>
-        </div>
-        <div class="qa-checks-grid">
-          <div v-for="(chk, idx) in qaReport.checks" :key="idx" class="qa-check-item" :class="chk.ok ? 'ok' : 'fail'">
-            <span class="qac-icon">{{ chk.ok ? '✅' : '❌' }}</span>
-            <div class="qac-body">
-              <div class="qac-name">{{ chk.name }}</div>
-              <div class="qac-detail">{{ chk.detail }}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
     <!-- Header -->
     <header class="ev-header">
       <div class="ev-header-inner">
         <div class="ev-brand">
           <div class="ev-title-row">
             <h1 class="ev-title">{{ tr('eventTitle') }}</h1>
-            <span v-if="isSandbox" class="header-sb-tag">{{ tr('sandboxBadge') }}</span>
           </div>
           <div class="ev-meta-row">
             <span>{{ tr('eventSubtitle') }}</span>
@@ -1237,22 +553,8 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
                 ({{ tr('trackedLabel') }} {{ standings.trackedGames }} · {{ tr('manualLabel') }} {{ standings.manualGames }})
               </span>
             </span>
-            <span class="live-auto-pill" :title="lastCheckedText">
-              <span class="live-dot" :class="{ syncing: isSyncing }"></span>
-              <span>{{ tr('liveAutoSyncLabel') }}</span>
-              <span v-if="lastCheckedText" class="live-ts">{{ lastCheckedText }}</span>
-            </span>
-            <span
-              v-if="dashboardTimerDisplay"
-              class="hdr-timer-pill"
-              :class="`sev-${dashboardTimerDisplay.severity}`"
-            >
-              {{
-                dashboardTimerDisplay.isExpired
-                  ? '⏰ 00:00'
-                  : (dashboardTimerDisplay.status === 'paused' ? '⏸ ' : '⏱ ') + dashboardTimerDisplay.formatted
-              }}
-              <small>R{{ dashboardTimerDisplay.round }} · {{ dashboardTimerDisplay.ruleTag }}</small>
+            <span class="archive-pill">
+              <span>📁 {{ tr('archiveBadge') }}</span>
             </span>
           </div>
         </div>
@@ -1272,52 +574,16 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
             </button>
           </div>
 
-          <button
-            v-if="activeScorerKey"
-            type="button"
-            class="hdr-btn resume-btn"
-            @click="emit('resume-scorer')"
-          >
-            🀄 {{ tr('resumeScorer') }} ({{ activeScorerKey }})
-          </button>
-
-          <button
-            type="button"
-            class="hdr-btn monitor-btn"
-            @click="openLiveMonitor"
-          >
-            📺 {{ tr('liveMonitorBtn') }}
-          </button>
-
-          <button
-            v-if="!isSandbox"
-            type="button"
-            class="hdr-btn"
-            @click="switchSandboxRoute(true)"
-            :title="tr('liveGoSandbox')"
-          >
-            🧪 {{ tr('liveGoSandbox') }}
+          <button type="button" class="hdr-btn" @click="handleExportCsv">
+            📥 {{ tr('exportCsvBtn') }}
           </button>
 
           <button type="button" class="hdr-btn" @click="copyEventLink">
             🔗 {{ tr('copyLink') }}
           </button>
 
-          <button type="button" class="hdr-btn" :disabled="isSyncing" @click="loadState(false, true)">
-            ↻ {{ isSyncing ? tr('refreshing') : tr('refresh') }}
-          </button>
-
           <button type="button" class="hdr-btn icon-only" @click="toggleTheme" title="Theme">
             {{ isDark ? '☀️' : '🌙' }}
-          </button>
-
-          <button
-            type="button"
-            class="hdr-btn staff-btn"
-            :class="{ active: isStaff }"
-            @click="isStaffModalOpen = true"
-          >
-            {{ isStaff ? '🔓 ' + tr('staffActive') : '🔐 ' + tr('staffBtn') }}
           </button>
         </div>
       </div>
@@ -1353,7 +619,7 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
     <main class="ev-main">
       <div v-if="loadError" class="ev-error-banner">
         ⚠️ {{ loadError }}
-        <button type="button" @click="loadState(false)">{{ tr('refresh') }}</button>
+        <button type="button" @click="loadState()">{{ tr('refresh') }}</button>
       </div>
 
       <!-- ============================ TAB 1: STANDINGS ============================ -->
@@ -1792,7 +1058,7 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
       <section v-else-if="activeTab === 'gamelogs'" class="tab-section">
         <EventGameLogsTab
           :results="state.results"
-          :live-games="liveState.liveGames"
+          :live-games="emptyLiveGames"
           :standings="standings"
           :mvp-report="mvpReport"
           :config="state.config"
@@ -1830,7 +1096,6 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
             >
               <span>{{ tr('roundShort', { n: r }) }}</span>
               <span class="rp-count">{{ standings.roundCompletedCounts[r - 1] }}/7</span>
-              <span v-if="isRoundLockedByConfig(r)" class="rp-lock">🔒</span>
             </button>
           </div>
 
@@ -1858,17 +1123,6 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
                 {{ tr('viewFullMatrix') }}
               </button>
             </div>
-
-            <button
-              v-if="isStaff && scheduleViewMode === 'cards'"
-              type="button"
-              class="btn-lock-round"
-              :class="{ locked: isRoundLockedByConfig(selectedRound) }"
-              :disabled="isBusy"
-              @click="handleQuickToggleRoundLock(selectedRound)"
-            >
-              {{ isRoundLockedByConfig(selectedRound) ? '🔓 ' + tr('unlockRound') : '🔒 ' + tr('lockRound') }}
-            </button>
           </div>
         </div>
 
@@ -1894,11 +1148,6 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
                 <span v-if="state.results[slot.key]" class="status-pill done">
                   ✓ {{ state.results[slot.key].source === 'scorer' ? tr('sourceScorer') : tr('sourceManual') }}
                 </span>
-                <span v-else-if="liveState.liveGames[slot.key]" class="status-pill live-now">
-                  ● {{ tr('liveInProgressTag') }} ({{ liveState.liveGames[slot.key].wind }}{{ liveState.liveGames[slot.key].roundNum }}局 {{ liveState.liveGames[slot.key].renchan }}本)
-                </span>
-                <span v-else-if="isSlotLocked(slot)" class="status-pill locked">🔒 {{ tr('statusLocked') }}</span>
-                <span v-else class="status-pill pending">{{ tr('statusPending') }}</span>
               </div>
             </div>
 
@@ -1944,71 +1193,11 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
                     </template>
                   </template>
                 </div>
-                <div v-else-if="liveState.liveGames[slot.key]" class="tp-score">
-                  <template
-                    v-for="lIdx in [liveState.liveGames[slot.key].seatPlayerIds.indexOf(pid)]"
-                    :key="pid"
-                  >
-                    <template v-if="lIdx >= 0">
-                      <span class="tp-wind-mini">{{ liveState.liveGames[slot.key].winds[lIdx] }}</span>
-                      <strong class="tp-live-score">{{ liveState.liveGames[slot.key].scores[lIdx].toLocaleString() }}</strong>
-                    </template>
-                  </template>
-                </div>
               </div>
             </div>
 
-            <div class="table-card-actions">
+            <div v-if="state.results[slot.key]?.rounds" class="table-card-actions">
               <button
-                v-if="!state.results[slot.key] && liveState.liveGames[slot.key]"
-                type="button"
-                class="act-btn continue-btn"
-                :disabled="isSlotLocked(slot)"
-                @click="handleContinueLiveTable(slot)"
-              >
-                🔄 {{ tr('continueOnDevice') }}
-              </button>
-              <!-- Table 4 (JP-C): emphasize Result Only first, still allow Scorer -->
-              <template v-if="slot.isJpC">
-                <button
-                  type="button"
-                  class="act-btn primary jpc-primary"
-                  :disabled="isSlotLocked(slot)"
-                  @click="openScoreModal(slot)"
-                >
-                  📝 {{ state.results[slot.key] ? tr('editResult') : tr('recordResultOnly') }}
-                </button>
-                <button
-                  type="button"
-                  class="act-btn secondary"
-                  :disabled="isSlotLocked(slot)"
-                  @click="openSeatPicker(slot)"
-                >
-                  🀄 {{ tr('startScorer') }}
-                </button>
-              </template>
-              <!-- Tables 1,2,3,5,6,7: emphasize Live Scorer first, also allow Result Only -->
-              <template v-else>
-                <button
-                  type="button"
-                  class="act-btn primary"
-                  :disabled="isSlotLocked(slot)"
-                  @click="openSeatPicker(slot)"
-                >
-                  🀄 {{ tr('startScorer') }}
-                </button>
-                <button
-                  type="button"
-                  class="act-btn secondary"
-                  :disabled="isSlotLocked(slot)"
-                  @click="openScoreModal(slot)"
-                >
-                  📝 {{ state.results[slot.key] ? tr('editResult') : tr('recordResultOnly') }}
-                </button>
-              </template>
-
-              <button
-                v-if="state.results[slot.key]?.rounds"
                 type="button"
                 class="act-btn log-btn"
                 @click="matchLogKey = slot.key"
@@ -2202,32 +1391,6 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
     </main>
 
     <!-- Modals -->
-    <EventSeatPickerModal
-      v-if="seatPickerSlot"
-      :slot="seatPickerSlot"
-      :event-locale="eventLocale"
-      :show-name-parentheses="showNameParens"
-      :tr="tr"
-      @close="seatPickerSlot = null"
-      @launch="handleLaunchScorer"
-    />
-
-    <EventScoreModal
-      v-if="scoreModalSlot"
-      :slot="scoreModalSlot"
-      :config="state.config"
-      :existing-result="state.results[scoreModalSlot.key] || null"
-      :preset="scoreModalPreset"
-      :is-staff="isStaff"
-      :is-submitting="isBusy"
-      :event-locale="eventLocale"
-      :show-name-parentheses="showNameParens"
-      :tr="tr"
-      @close="scoreModalSlot = null; scoreModalPreset = null"
-      @submit="handleManualSubmit"
-      @delete="handleDeleteResult"
-    />
-
     <EventPlayerModal
       v-if="selectedPlayerStanding"
       :standing="selectedPlayerStanding"
@@ -2248,23 +1411,6 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
       :event-locale="eventLocale"
       :tr="tr"
       @close="matchLogKey = null"
-    />
-
-    <EventStaffModal
-      v-if="isStaffModalOpen"
-      :is-staff="isStaff"
-      :config="state.config"
-      :audit-log="state.auditLog"
-      :is-busy="isBusy"
-      :is-sandbox="isSandbox"
-      :tr="tr"
-      @close="isStaffModalOpen = false"
-      @login="handleStaffLogin"
-      @logout="handleStaffLogout"
-      @save-config="handleSaveConfig"
-      @rollback="handleRollback"
-      @export-csv="handleExportCsv"
-      @export-json="handleExportJson"
     />
   </div>
 </template>
@@ -2525,17 +1671,17 @@ const fmtPct = (v: number | null) => (v !== null ? `${v.toFixed(1)}%` : '-');
   color: var(--text-dimmed);
   margin-left: 3px;
 }
-.live-auto-pill {
+.archive-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 800;
-  color: #16a34a;
-  background: rgba(22, 163, 74, 0.12);
-  border: 1px solid rgba(22, 163, 74, 0.35);
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+  border: 1px solid rgba(37, 99, 235, 0.35);
 }
 .live-dot {
   width: 7px;

@@ -370,7 +370,7 @@ const pName = (pid: number, style: 'full' | 'compact' = 'compact') =>
             </option>
           </select>
 
-          <label class="gl-live-toggle">
+          <label v-if="Object.keys(liveGames || {}).length > 0" class="gl-live-toggle">
             <input type="checkbox" v-model="includeLive" />
             <span>{{ tLoc('진행중(LIVE) 포함', 'Include LIVE', '進行中(LIVE)含む') }}</span>
           </label>

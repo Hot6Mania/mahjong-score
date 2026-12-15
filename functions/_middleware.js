@@ -10,13 +10,7 @@
 const EVENT_TITLE = '2026 KNU X NPM MAHJONG TEAM LEAGUE';
 const EVENT_SHORT_TITLE = 'KNU X NPM 2026';
 const EVENT_DESC =
-  '2026 KNU X NPM MAHJONG TEAM LEAGUE — Live Scoreboard, Standings & 6-Round Schedule (Nov 28, 2026)';
-const TEST_TITLE = '[TEST] 2026 KNU X NPM MAHJONG TEAM LEAGUE';
-const TEST_DESC =
-  'Test Sandbox — 2026 KNU X NPM MAHJONG TEAM LEAGUE Live Scoreboard & Standings';
-const LIVE_TITLE = '[LIVE] 2026 KNU X NPM MAHJONG TEAM LEAGUE';
-const LIVE_DESC =
-  'Live 7-Table Projector Monitor — 2026 KNU X NPM MAHJONG TEAM LEAGUE';
+  '2026 KNU X NPM MAHJONG TEAM LEAGUE — Final Results Archive, Standings & Statistics (Nov 28, 2026)';
 
 function isKnuNpmRequest(url) {
   const host = (url.hostname || '').toLowerCase();
@@ -87,20 +81,8 @@ export async function onRequest(context) {
     return response;
   }
 
-  const isTest = isSandboxRequest(url);
-  const isLive =
-    url.pathname === '/live' ||
-    url.pathname === '/test/live' ||
-    url.pathname === '/knu-npm-2026/live' ||
-    url.pathname === '/knu-npm-2026/test/live';
-  const title = isLive
-    ? isTest
-      ? `[TEST LIVE] ${EVENT_TITLE}`
-      : LIVE_TITLE
-    : isTest
-      ? TEST_TITLE
-      : EVENT_TITLE;
-  const description = isLive ? LIVE_DESC : isTest ? TEST_DESC : EVENT_DESC;
+  const title = EVENT_TITLE;
+  const description = EVENT_DESC;
   const langParam = (url.searchParams.get('lang') || '').toLowerCase();
   const htmlLang = langParam === 'ja' || langParam === 'ko' ? langParam : 'en';
   const canonicalUrl = `${url.origin}${url.pathname === '/' ? '/' : url.pathname}`;

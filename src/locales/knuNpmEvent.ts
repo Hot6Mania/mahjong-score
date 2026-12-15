@@ -46,7 +46,7 @@ export const KNU_NPM_TRANSLATIONS: Record<EventLocale, Record<string, string>> =
     tabDetailedStats: 'Detailed Stats',
     tabGameLogs: 'Game Logs',
     tabMvp: 'MVP Candidates',
-    tabSchedule: 'Schedule & Record',
+    tabSchedule: 'Schedule & Results',
     tabRosters: 'Team Rosters',
     tabRules: 'Rules',
 
@@ -58,6 +58,8 @@ export const KNU_NPM_TRANSLATIONS: Record<EventLocale, Record<string, string>> =
       '※ Format: All (Tracked). Result-only games (e.g. Table 4) count in overall standings only.',
     dualMetricLegend: 'Format: All (Tracked)',
     liveAutoSyncLabel: 'AUTO LIVE',
+    archiveBadge: 'FINAL ARCHIVE',
+    exportCsvBtn: 'Export CSV',
 
     rank: 'Rank',
     team: 'Team',
@@ -313,7 +315,7 @@ export const KNU_NPM_TRANSLATIONS: Record<EventLocale, Record<string, string>> =
     tabDetailedStats: '詳細スタッツ',
     tabGameLogs: '局別対局ログ',
     tabMvp: 'MVP候補',
-    tabSchedule: '対戦表・結果入力',
+    tabSchedule: '対戦表・結果',
     tabRosters: 'チーム編成',
     tabRules: '大会ルール',
 
@@ -325,6 +327,8 @@ export const KNU_NPM_TRANSLATIONS: Record<EventLocale, Record<string, string>> =
       '※ 「全対局(詳細集計)」表記。結果のみ記録された対局(4番卓等)は総合順位のみ反映。',
     dualMetricLegend: '表記：全対局 (詳細集計)',
     liveAutoSyncLabel: '自動更新',
+    archiveBadge: '最終結果アーカイブ',
+    exportCsvBtn: 'CSV出力',
 
     rank: '順位',
     team: 'チーム',
@@ -580,7 +584,7 @@ export const KNU_NPM_TRANSLATIONS: Record<EventLocale, Record<string, string>> =
     tabDetailedStats: '상세 스탯',
     tabGameLogs: '국별 기록',
     tabMvp: 'MVP 후보',
-    tabSchedule: '대진표 · 점수 기록',
+    tabSchedule: '대진표 · 결과',
     tabRosters: '팀 로스터',
     tabRules: '대회 규정',
 
@@ -592,6 +596,8 @@ export const KNU_NPM_TRANSLATIONS: Record<EventLocale, Record<string, string>> =
       '※ 괄호 표기는 \'전체 대국(세부 스탯 집계 대국)\'이며, 결과만 기록된 대국(4번탁 등)은 종합 순위에만 반영됩니다.',
     dualMetricLegend: '표기: 전체 (집계대국)',
     liveAutoSyncLabel: '자동 갱신',
+    archiveBadge: '최종 결과 아카이브',
+    exportCsvBtn: 'CSV 다운로드',
 
     rank: '순위',
     team: '팀',
